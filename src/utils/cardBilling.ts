@@ -1,19 +1,23 @@
 import { FALLBACK_USD_MXN_RATE } from '../lib/exchangeRate';
-import type {
-  BudgetItem,
-  CardStatement,
-  CreditCard,
-  Subscription,
-  Transaction,
+import {
+  MSI_MAX_MONTHS,
+  MSI_MIN_MONTHS,
+  type BudgetItem,
+  type CardStatement,
+  type CreditCard,
+  type Subscription,
+  type Transaction,
 } from '../types/finance';
 import {
   clampedDate,
   getNextDayOccurrence,
   getSubscriptionGrossMonthlyMxn,
+  getSubscriptionMonthlyAmount,
 } from './creditRadar';
 import { getMonthKey, parseISODate, shiftMonthKey, toISODate } from './format';
 
 const MS_PER_DAY = 86400000;
+const CYCLE_KEY_PATTERN = /^[0-9]{4}-(0[1-9]|1[0-2])$/;
 
 function startOfDay(d: Date): Date {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
@@ -44,6 +48,45 @@ export function monthsBetweenCycleKeys(fromKey: string, toKey: string): number {
   const [fy, fm] = fromKey.split('-').map(Number);
   const [ty, tm] = toKey.split('-').map(Number);
   return (ty - fy) * 12 + (tm - fm);
+}
+
+/**
+ * Exact per-installment MSI amount absorbing rounding cents on the final installment
+ * so the sum of installments 1..months equals `total` to the exact cent.
+ */
+export function getMsiInstallmentAmount(
+  total: number,
+  months: number,
+  installmentIndex1Based: number
+): number {
+  const cleanTotal = roundMoney(Math.max(0, total));
+  const cleanMonths = Math.max(1, Math.round(months));
+  if (cleanMonths <= 1) return cleanTotal;
+  const base = Math.floor((cleanTotal / cleanMonths) * 100) / 100;
+  if (installmentIndex1Based >= cleanMonths) {
+    return roundMoney(Math.max(0, cleanTotal - base * (cleanMonths - 1)));
+  }
+  return base;
+}
+
+/**
+ * Sums exact MSI installments from `fromIndex1Based` through `toIndex1Based` (inclusive).
+ */
+export function sumMsiInstallmentsRange(
+  total: number,
+  months: number,
+  fromIndex1Based: number,
+  toIndex1Based: number
+): number {
+  const cleanMonths = Math.max(1, Math.round(months));
+  const start = Math.max(1, Math.round(fromIndex1Based));
+  const end = Math.min(cleanMonths, Math.round(toIndex1Based));
+  if (start > end) return 0;
+  let sum = 0;
+  for (let i = start; i <= end; i++) {
+    sum += getMsiInstallmentAmount(total, cleanMonths, i);
+  }
+  return roundMoney(sum);
 }
 
 /**
@@ -132,12 +175,119 @@ export function getCurrentAndLastClosedCycleKeys(
   return { openCycleKey, lastClosedCycleKey };
 }
 
+export interface ResolvedMsiState {
+  transaction: Transaction;
+  totalMonths: number;
+  startCycleKey: string; // Cycle of installment #1
+  paidCount: number; // 0..totalMonths
+  remainingInstallments: number;
+  remainingBalance: number;
+  isSettled: boolean;
+  isExplicitTracking: boolean;
+}
+
+/**
+ * Resolves the canonical MSI state for a credit card transaction, supporting:
+ * - New MSI purchases (`msiPaidMonths = 0`, `msiStartCycleKey = purchaseCycle`)
+ * - In-progress MSI plans (`msiPaidMonths > 0`, `msiStartCycleKey` aligned to paid/unpaid current month)
+ * - Settled / liquidated MSI plans (`msiSettled = true` or `msiPaidMonths >= msiMonths`)
+ * - Legacy MSI transactions (no `msiPaidMonths` / `msiStartCycleKey`) without breaking existing data
+ */
+export function resolveMsiPlanState(
+  tx: Transaction,
+  card: CreditCard,
+  lastClosedCycleKey: string,
+  statementMap?: Map<string, CardStatement>
+): ResolvedMsiState | null {
+  if (
+    tx.type !== 'expense' ||
+    !tx.isMsi ||
+    typeof tx.msiMonths !== 'number' ||
+    !Number.isFinite(tx.msiMonths) ||
+    tx.msiMonths < MSI_MIN_MONTHS
+  ) {
+    return null;
+  }
+
+  const totalMonths = Math.min(MSI_MAX_MONTHS, Math.max(MSI_MIN_MONTHS, Math.round(tx.msiMonths)));
+  const startCycleKey =
+    tx.msiStartCycleKey && CYCLE_KEY_PATTERN.test(tx.msiStartCycleKey)
+      ? tx.msiStartCycleKey
+      : getCycleKeyForDate(parseISODate(tx.date), card.cutoffDay);
+
+  const isExplicitTracking =
+    typeof tx.msiPaidMonths === 'number' || Boolean(tx.msiStartCycleKey) || Boolean(tx.msiSettled);
+
+  let paidCount: number;
+  if (tx.msiSettled === true) {
+    paidCount = totalMonths;
+  } else if (typeof tx.msiPaidMonths === 'number' && Number.isFinite(tx.msiPaidMonths)) {
+    paidCount = Math.min(totalMonths, Math.max(0, Math.round(tx.msiPaidMonths)));
+  } else {
+    // Legacy compatibility: cycles strictly older than lastClosedCycleKey are already paid
+    const installmentsBeforeLastClosed = monthsBetweenCycleKeys(startCycleKey, lastClosedCycleKey);
+    let legacyPaid = Math.max(0, Math.min(totalMonths, installmentsBeforeLastClosed));
+    const lastClosedStmt = statementMap?.get(lastClosedCycleKey);
+    const lastClosedInstallment = installmentsBeforeLastClosed + 1;
+    if (
+      lastClosedStmt?.status === 'paid' &&
+      lastClosedInstallment >= 1 &&
+      lastClosedInstallment <= totalMonths
+    ) {
+      legacyPaid = Math.min(totalMonths, Math.max(legacyPaid, lastClosedInstallment));
+    }
+    paidCount = legacyPaid;
+  }
+
+  const isSettled = Boolean(tx.msiSettled) || paidCount >= totalMonths;
+  const effectivePaid = isSettled ? totalMonths : paidCount;
+  const remainingInstallments = Math.max(0, totalMonths - effectivePaid);
+  const remainingBalance = isSettled
+    ? 0
+    : sumMsiInstallmentsRange(tx.amount, totalMonths, effectivePaid + 1, totalMonths);
+
+  return {
+    transaction: tx,
+    totalMonths,
+    startCycleKey,
+    paidCount: effectivePaid,
+    remainingInstallments,
+    remainingBalance,
+    isSettled,
+    isExplicitTracking,
+  };
+}
+
 export interface CycleMsiInstallment {
   transaction: Transaction;
   monthlyAmount: number;
   installmentNumber: number;
   totalInstallments: number;
   remainingInstallmentsFromHere: number;
+  paidCount: number;
+  startCycleKey: string;
+}
+
+export interface ActiveCardMsiPlan {
+  transaction: Transaction;
+  startCycleKey: string;
+  paidCount: number;
+  totalInstallments: number;
+  remainingInstallments: number;
+  remainingBalance: number;
+  currentCycleInstallmentAmount: number;
+  nextInstallmentAmount: number;
+  nextInstallmentNumber: number;
+  nextChargeCycleKey: string;
+  isCurrentCyclePaid: boolean;
+  displayProgressLabel: string;
+}
+
+export interface MsiProjectionMonth {
+  cycleKey: string;
+  label: string;
+  amount: number;
+  activePlans: number;
 }
 
 export type LinkedServiceCycleStatus = 'recent' | 'upcoming' | 'charged' | 'scheduled';
@@ -205,14 +355,22 @@ export interface CardBankingSummary {
   unpaidClosedBalance: number;
   /** Non-MSI expenses + linked services accumulated in the currently open cycle. */
   openCycleAccumulated: number;
-  /** Pure expenses breakdown (unpaid closed + non-service open cycle spend) for 4-col bar. */
+  /** Pure expenses breakdown (unpaid closed + non-service open cycle spend). */
   expensesBreakdown: number;
-  /** Linked subscriptions + fixed budgets total on this card for 4-col bar. */
+  /** Linked subscriptions + fixed budgets total on this card. */
   servicesBreakdown: number;
-  /** Remaining MSI principal starting from the current open cycle onward (no double counting). */
+  /** Remaining MSI principal NOT already counted inside unpaidClosedBalance (used in total debt). */
   remainingMsiBalance: number;
+  /** Total remaining MSI principal across all active plans on this card (exact unpaid installments). */
+  totalActiveMsiRemaining: number;
   /** Monthly MSI installment sum due in the open cycle. */
   openCycleMsiDue: number;
+  /** All active (non-settled) MSI plans for this card, including plans whose current month is already paid. */
+  activeMsiPlans: ActiveCardMsiPlan[];
+  /** Settled / liquidated MSI plans on this card. */
+  settledMsiPlans: Transaction[];
+  /** 6-month MSI commitment projection starting from the open cycle. */
+  msiProjection6m: MsiProjectionMonth[];
   /** Total real accumulated debt on the credit line. */
   totalAccumulatedDebt: number;
   availableCredit: number;
@@ -233,11 +391,9 @@ function findMatchingTransactionForSubscription(
 
   for (const tx of cycleTransactions) {
     if (usedTxIds.has(tx.id)) continue;
-    // 1. Explicit link via subscriptionId
     if (tx.subscriptionId && tx.subscriptionId === sub.id) {
       return tx;
     }
-    // 2. Normalized name + matching amount (within $1.50 MXN tolerance for USD rounding)
     const amountClose = Math.abs(tx.amount - chargeAmountMxn) <= 1.5;
     if (!amountClose) continue;
     const normDesc = normalizeLabel(tx.description);
@@ -296,14 +452,12 @@ function evaluateServiceCycleStatus(
   }
 
   if (!isOpenCycle) {
-    // Closed cycle: check if charged within the last 3 days
     if (daysFromToday >= -3 && daysFromToday <= -1) {
       return { cycleStatus: 'recent', daysFromToday, isNewlyAddedInCycle };
     }
     return { cycleStatus: 'charged', daysFromToday, isNewlyAddedInCycle };
   }
 
-  // Open cycle
   if (daysFromToday >= -3 && daysFromToday <= -1) {
     return { cycleStatus: 'recent', daysFromToday, isNewlyAddedInCycle };
   }
@@ -325,6 +479,7 @@ function buildCycleSummary(
   openCycleKey: string,
   lastClosedCycleKey: string,
   cardTransactions: Transaction[],
+  resolvedMsiMap: Map<string, ResolvedMsiState>,
   cardSubscriptions: Subscription[],
   cardFixedBudgets: BudgetItem[],
   statementMap: Map<string, CardStatement>,
@@ -335,45 +490,69 @@ function buildCycleSummary(
   const isOpen = cycleKey === openCycleKey;
   const isLastClosed = cycleKey === lastClosedCycleKey;
   const statement = statementMap.get(cycleKey) ?? null;
+  const advancedIdsInSnapshot = new Set(statement?.snapshot?.msiIdsAdvanced ?? []);
 
   const regularTransactions: Transaction[] = [];
   const msiInstallments: CycleMsiInstallment[] = [];
 
   for (const tx of cardTransactions) {
     if (tx.type !== 'expense') continue;
-    const txCycleKey = getCycleKeyForDate(parseISODate(tx.date), card.cutoffDay);
 
-    if (tx.isMsi && tx.msiMonths && tx.msiMonths >= 2) {
-      const diff = monthsBetweenCycleKeys(txCycleKey, cycleKey);
-      if (diff >= 0 && diff < tx.msiMonths) {
-        const monthlyAmount = tx.amount / tx.msiMonths;
+    if (tx.isMsi && tx.msiMonths && tx.msiMonths >= MSI_MIN_MONTHS) {
+      const msi = resolvedMsiMap.get(tx.id);
+      if (!msi) continue;
+      const diff = monthsBetweenCycleKeys(msi.startCycleKey, cycleKey);
+      const installmentNumber = diff + 1;
+      if (installmentNumber < 1 || installmentNumber > msi.totalMonths) continue;
+
+      let shouldIncludeInCycle = false;
+      if (isOpen) {
+        shouldIncludeInCycle = !msi.isSettled && installmentNumber > msi.paidCount;
+      } else if (advancedIdsInSnapshot.has(tx.id)) {
+        // Explicitly recorded in this closed cycle's closing snapshot
+        shouldIncludeInCycle = true;
+      } else if (msi.isExplicitTracking) {
+        // For explicitly tracked plans (new or in-progress): only bill installments not already paid
+        // prior to this cycle, so "Ya en curso" plans never fabricate past unpaid debt.
+        shouldIncludeInCycle = !msi.isSettled && installmentNumber > msi.paidCount;
+      } else {
+        // Legacy MSI transaction without explicit msiPaidMonths
+        shouldIncludeInCycle = !tx.msiSettled;
+      }
+
+      if (shouldIncludeInCycle) {
+        const monthlyAmount = getMsiInstallmentAmount(
+          tx.amount,
+          msi.totalMonths,
+          installmentNumber
+        );
         msiInstallments.push({
           transaction: tx,
           monthlyAmount,
-          installmentNumber: diff + 1,
-          totalInstallments: tx.msiMonths,
-          remainingInstallmentsFromHere: tx.msiMonths - diff,
+          installmentNumber,
+          totalInstallments: msi.totalMonths,
+          remainingInstallmentsFromHere: msi.totalMonths - diff,
+          paidCount: msi.paidCount,
+          startCycleKey: msi.startCycleKey,
         });
       }
-    } else if (txCycleKey === cycleKey) {
-      regularTransactions.push(tx);
+    } else {
+      const txCycleKey = getCycleKeyForDate(parseISODate(tx.date), card.cutoffDay);
+      if (txCycleKey === cycleKey) {
+        regularTransactions.push(tx);
+      }
     }
   }
 
   regularTransactions.sort((a, b) => b.date.localeCompare(a.date));
   msiInstallments.sort((a, b) => b.monthlyAmount - a.monthlyAmount);
 
-  // Build linked services (active subscriptions + fixed budgets assigned to this card)
-  // For older historical cycles (older than lastClosedCycle), only attach services if there's
-  // no future-creation conflict (e.g., createdAt <= cutoffISO) and skip unlogged services on
-  // very old cycles that have neither transactions nor a statement.
   const linkedServices: CycleLinkedService[] = [];
   const matchedTxIds = new Set<string>();
   const shouldIncludeRecurringServices = isOpen || isLastClosed;
 
   for (const sub of cardSubscriptions) {
     if (!sub.active) continue;
-    // If subscription was explicitly created AFTER this closed cycle ended, don't backfill it into past cycles
     if (!isOpen && sub.createdAt && sub.createdAt > dates.cutoffISO) continue;
     const chargeDate = getOccurrenceInCycle(dates, sub.billingDay);
     const amountMxn = roundMoney(getSubscriptionGrossMonthlyMxn(sub, usdToMxnRate));
@@ -387,7 +566,6 @@ function buildCycleSummary(
     );
     if (matchedTx) matchedTxIds.add(matchedTx.id);
 
-    // For cycles older than lastClosed, only include if matched by a real transaction or manual statement
     if (!shouldIncludeRecurringServices && !matchedTx && !statement) continue;
 
     const { cycleStatus, daysFromToday, isNewlyAddedInCycle } = evaluateServiceCycleStatus(
@@ -457,7 +635,6 @@ function buildCycleSummary(
     });
   }
 
-  // Sort linked services: recent first, then upcoming, then charged, then scheduled
   const statusOrder: Record<LinkedServiceCycleStatus, number> = {
     recent: 0,
     upcoming: 1,
@@ -495,7 +672,8 @@ function buildCycleSummary(
       .reduce((sum, svc) => sum + svc.amountMxn, 0)
   );
 
-  // Independent automatic Money total (no double-counting of matched service transactions)
+  // If this closed cycle was archived with an immutable snapshot, respect its tracked values
+  // when computing live trackedTotal only if no current data exists; otherwise live tracked is exact.
   const trackedTotal = roundMoney(trackedRegularSpend + trackedMsiDue + unloggedServicesTotal);
 
   let cycleAmount = trackedTotal;
@@ -562,13 +740,25 @@ function buildCycleSummary(
   };
 }
 
+function formatProjectionMonthLabel(cycleKey: string, includeYear: boolean): string {
+  const [year, month] = cycleKey.split('-').map(Number);
+  const d = new Date(year, (month || 1) - 1, 1);
+  const shortMonth = d
+    .toLocaleDateString('es-MX', { month: 'short' })
+    .replace(/\./g, '')
+    .trim();
+  const cap = shortMonth.charAt(0).toUpperCase() + shortMonth.slice(1);
+  return includeYear ? `${cap} '${String(year).slice(-2)}` : cap;
+}
+
 /**
- * Computes the complete real banking state for every credit card, linking:
- * - Credit card transactions (assigned by purchase date vs cutoffDay)
- * - Active subscriptions / streaming assigned to the card (anti-duplicated)
- * - Fixed budgets / apartados assigned to the card (anti-duplicated)
- * - Active MSI installments
- * - Manual bank statements (`override` | `add`) kept independent from Money's calculation
+ * Single source of truth computing the complete real banking state for every credit card:
+ * - Last closed statement ("Pago para no generar intereses")
+ * - Open cycle spend (regular expenses + linked subscriptions/fixed budgets, anti-duplicated)
+ * - Active & settled MSI plans (supporting new & in-progress MSI with exact rounding)
+ * - 6-month MSI commitment projection
+ * - Total real accumulated debt & real available credit (only unpaid MSI blocks credit)
+ * - Monthly billing cycle history sorted newest -> oldest
  */
 export function computeAllCardBanking(
   cards: CreditCard[],
@@ -595,18 +785,26 @@ export function computeAllCardBanking(
     const cardStatementList = cardStatements.filter((s) => s.cardId === card.id);
     const statementMap = new Map(cardStatementList.map((s) => [s.cycleKey, s]));
 
+    // Resolve all MSI plans for this card once
+    const resolvedMsiMap = new Map<string, ResolvedMsiState>();
+    for (const tx of cardTransactions) {
+      const resolved = resolveMsiPlanState(tx, card, lastClosedCycleKey, statementMap);
+      if (resolved) resolvedMsiMap.set(tx.id, resolved);
+    }
+
     const cycleKeySet = new Set<string>([openCycleKey, lastClosedCycleKey]);
-    for (let i = 1; i <= 4; i++) {
+    for (let i = 1; i <= 5; i++) {
       cycleKeySet.add(shiftMonthKey(openCycleKey, -i));
     }
 
-    const minAllowedCycle = shiftMonthKey(openCycleKey, -12);
+    const minAllowedCycle = shiftMonthKey(openCycleKey, -24);
     for (const stmt of cardStatementList) {
       if (stmt.cycleKey <= openCycleKey && stmt.cycleKey >= minAllowedCycle) {
         cycleKeySet.add(stmt.cycleKey);
       }
     }
     for (const tx of cardTransactions) {
+      if (tx.isMsi) continue;
       const txCycle = getCycleKeyForDate(parseISODate(tx.date), card.cutoffDay);
       if (txCycle <= openCycleKey && txCycle >= minAllowedCycle) {
         cycleKeySet.add(txCycle);
@@ -621,6 +819,7 @@ export function computeAllCardBanking(
         openCycleKey,
         lastClosedCycleKey,
         cardTransactions,
+        resolvedMsiMap,
         cardSubscriptions,
         cardFixedBudgets,
         statementMap,
@@ -632,12 +831,14 @@ export function computeAllCardBanking(
     const openCycle = history.find((h) => h.isOpen)!;
     const lastClosedCycle = history.find((h) => h.isLastClosed)!;
 
-    // Unpaid closed balance: last closed cycle + any earlier closed cycle explicitly pending
+    // Track pending closed cycle keys so we never double-count closed-cycle MSI installments
     let unpaidClosedBalance = 0;
+    const pendingClosedKeys = new Set<string>();
     const countedClosedKeys = new Set<string>();
     for (const cycle of history) {
       if (!cycle.isOpen && cycle.status === 'pending') {
         unpaidClosedBalance += cycle.remainingToPay;
+        pendingClosedKeys.add(cycle.cycleKey);
         countedClosedKeys.add(cycle.cycleKey);
       }
     }
@@ -649,25 +850,103 @@ export function computeAllCardBanking(
       ) {
         const rem = Math.max(0, stmt.statementAmount - stmt.paidAmount);
         unpaidClosedBalance += rem;
+        if (rem > 0) pendingClosedKeys.add(stmt.cycleKey);
       }
     }
     unpaidClosedBalance = roundMoney(unpaidClosedBalance);
 
-    // Remaining MSI balance starting from openCycle onward (no double counting with closed statements)
+    // Build active & settled MSI plan lists and compute exact remaining MSI credit block
+    const activeMsiPlans: ActiveCardMsiPlan[] = [];
+    const settledMsiPlans: Transaction[] = [];
     let remainingMsiBalance = 0;
-    for (const tx of cardTransactions) {
-      if (!tx.isMsi || !tx.msiMonths || tx.msiMonths < 2) continue;
-      const txCycleKey = getCycleKeyForDate(parseISODate(tx.date), card.cutoffDay);
-      const diffToOpen = monthsBetweenCycleKeys(txCycleKey, openCycleKey);
-      if (diffToOpen < tx.msiMonths) {
-        const remainingCount = diffToOpen <= 0 ? tx.msiMonths : tx.msiMonths - diffToOpen;
-        remainingMsiBalance += (tx.amount / tx.msiMonths) * remainingCount;
+    let totalActiveMsiRemaining = 0;
+
+    for (const msi of resolvedMsiMap.values()) {
+      if (msi.isSettled) {
+        settledMsiPlans.push(msi.transaction);
+        continue;
       }
+
+      totalActiveMsiRemaining += msi.remainingBalance;
+
+      // Sum only unpaid installments NOT already counted inside unpaidClosedBalance
+      let unbilledRemainingForDebt = 0;
+      for (let k = msi.paidCount + 1; k <= msi.totalMonths; k++) {
+        const kCycleKey = shiftMonthKey(msi.startCycleKey, k - 1);
+        const alreadyInPendingClosed = kCycleKey < openCycleKey && pendingClosedKeys.has(kCycleKey);
+        if (!alreadyInPendingClosed) {
+          unbilledRemainingForDebt += getMsiInstallmentAmount(
+            msi.transaction.amount,
+            msi.totalMonths,
+            k
+          );
+        }
+      }
+      remainingMsiBalance += unbilledRemainingForDebt;
+
+      const openInstallmentNum = monthsBetweenCycleKeys(msi.startCycleKey, openCycleKey) + 1;
+      const isCurrentCyclePaid = msi.paidCount >= openInstallmentNum;
+      const currentCycleInstallmentAmount =
+        !isCurrentCyclePaid && openInstallmentNum >= 1 && openInstallmentNum <= msi.totalMonths
+          ? getMsiInstallmentAmount(msi.transaction.amount, msi.totalMonths, openInstallmentNum)
+          : 0;
+      const nextInstallmentNumber = Math.min(msi.totalMonths, msi.paidCount + 1);
+      const nextInstallmentAmount = getMsiInstallmentAmount(
+        msi.transaction.amount,
+        msi.totalMonths,
+        nextInstallmentNumber
+      );
+      const nextChargeCycleKey = shiftMonthKey(msi.startCycleKey, nextInstallmentNumber - 1);
+
+      const displayProgressLabel = isCurrentCyclePaid
+        ? `${msi.paidCount}/${msi.totalMonths} pagadas`
+        : `Mes ${nextInstallmentNumber} de ${msi.totalMonths}`;
+
+      activeMsiPlans.push({
+        transaction: msi.transaction,
+        startCycleKey: msi.startCycleKey,
+        paidCount: msi.paidCount,
+        totalInstallments: msi.totalMonths,
+        remainingInstallments: msi.remainingInstallments,
+        remainingBalance: msi.remainingBalance,
+        currentCycleInstallmentAmount,
+        nextInstallmentAmount,
+        nextInstallmentNumber,
+        nextChargeCycleKey,
+        isCurrentCyclePaid,
+        displayProgressLabel,
+      });
     }
+
+    activeMsiPlans.sort((a, b) => b.nextInstallmentAmount - a.nextInstallmentAmount);
+    settledMsiPlans.sort((a, b) => b.date.localeCompare(a.date));
     remainingMsiBalance = roundMoney(remainingMsiBalance);
+    totalActiveMsiRemaining = roundMoney(totalActiveMsiRemaining);
+
+    // 6-month MSI commitment projection starting at openCycleKey
+    const openYear = openCycleKey.slice(0, 4);
+    const msiProjection6m: MsiProjectionMonth[] = [];
+    for (let offset = 0; offset < 6; offset++) {
+      const projKey = shiftMonthKey(openCycleKey, offset);
+      let amount = 0;
+      let activePlans = 0;
+      for (const msi of resolvedMsiMap.values()) {
+        if (msi.isSettled) continue;
+        const k = monthsBetweenCycleKeys(msi.startCycleKey, projKey) + 1;
+        if (k > msi.paidCount && k >= 1 && k <= msi.totalMonths) {
+          amount += getMsiInstallmentAmount(msi.transaction.amount, msi.totalMonths, k);
+          activePlans += 1;
+        }
+      }
+      msiProjection6m.push({
+        cycleKey: projKey,
+        label: formatProjectionMonthLabel(projKey, projKey.slice(0, 4) !== openYear),
+        amount: roundMoney(amount),
+        activePlans,
+      });
+    }
 
     // Open cycle spend excluding MSI (MSI from open cycle onward is in remainingMsiBalance)
-    // Includes pure regular expenses after last cutoff + ALL linked services in open cycle (anti-duplicated!)
     const baseOpenCycleNonMsi = roundMoney(
       openCycle.trackedPureExpenses + openCycle.linkedServicesTotal
     );
@@ -695,7 +974,6 @@ export function computeAllCardBanking(
     const utilizationPercent =
       card.limit > 0 ? Math.min(100, (totalAccumulatedDebt / card.limit) * 100) : 0;
 
-    // 4-column breakdown: Gastos + Suscripciones/Fijos + MSI === totalAccumulatedDebt
     const servicesBreakdown = roundMoney(openCycle.linkedServicesTotal);
     const expensesBreakdown = roundMoney(
       Math.max(0, totalAccumulatedDebt - servicesBreakdown - remainingMsiBalance)
@@ -715,7 +993,11 @@ export function computeAllCardBanking(
       expensesBreakdown,
       servicesBreakdown,
       remainingMsiBalance,
+      totalActiveMsiRemaining,
       openCycleMsiDue: openCycle.trackedMsiDue,
+      activeMsiPlans,
+      settledMsiPlans,
+      msiProjection6m,
       totalAccumulatedDebt,
       availableCredit,
       utilizationPercent,
@@ -741,6 +1023,84 @@ export function computeAllCardBanking(
   }
 
   return results;
+}
+
+/**
+ * Computes the user's real free monthly margin after debit expenses, fixed budgets,
+ * active subscriptions, and pending credit card statement payments.
+ * Returns 0 if no income is registered in `monthKey`.
+ */
+export function computeMonthlyAvailableIncome(
+  transactions: Transaction[],
+  subscriptions: Subscription[],
+  budgetItems: BudgetItem[],
+  bankingSummaries: CardBankingSummary[],
+  usdToMxnRate: number = FALLBACK_USD_MXN_RATE,
+  monthKey: string = getMonthKey(new Date())
+): number {
+  let monthlyIncome = 0;
+  let debitExpenses = 0;
+
+  for (const tx of transactions) {
+    if (getMonthKey(tx.date) !== monthKey) continue;
+    if (tx.type === 'income') {
+      monthlyIncome += tx.amount;
+    } else if (tx.paymentMethodId === 'debit') {
+      debitExpenses += tx.amount;
+    }
+  }
+
+  if (monthlyIncome <= 0) return 0;
+
+  const fixedBudgetsTotal = budgetItems
+    .filter((b) => b.type === 'fixed')
+    .reduce((sum, b) => sum + b.limit, 0);
+
+  const activeSubsTotal = subscriptions
+    .filter((s) => s.active)
+    .reduce((sum, s) => sum + getSubscriptionMonthlyAmount(s, usdToMxnRate), 0);
+
+  const totalPendingCards = bankingSummaries.reduce((sum, b) => sum + b.unpaidClosedBalance, 0);
+
+  return Math.max(
+    0,
+    roundMoney(monthlyIncome - debitExpenses - (fixedBudgetsTotal + activeSubsTotal) - totalPendingCards)
+  );
+}
+
+export interface OptionalBureauAdvice {
+  currentUtilizationPct: number;
+  targetUtilizationPct: number;
+  suggestedPrepay: number;
+  monthlyAvailableIncome: number;
+}
+
+/**
+ * Strictly income-conditioned optional credit utilization tip:
+ * Only returns advice when utilization > 30% AND the user has sufficient real monthly
+ * available income to prepay down to 20% comfortably. Returns `null` otherwise.
+ */
+export function computeOptionalBureauAdvice(
+  cardSummary: CardBankingSummary,
+  monthlyAvailableIncome: number
+): OptionalBureauAdvice | null {
+  if (cardSummary.card.limit <= 0) return null;
+  if (cardSummary.utilizationPercent <= 30) return null;
+
+  const targetDebt = cardSummary.card.limit * 0.2;
+  const suggestedPrepay = roundMoney(cardSummary.totalAccumulatedDebt - targetDebt);
+  if (suggestedPrepay <= 0) return null;
+
+  if (!Number.isFinite(monthlyAvailableIncome) || monthlyAvailableIncome < suggestedPrepay) {
+    return null;
+  }
+
+  return {
+    currentUtilizationPct: Math.round(cardSummary.utilizationPercent),
+    targetUtilizationPct: 20,
+    suggestedPrepay,
+    monthlyAvailableIncome: roundMoney(monthlyAvailableIncome),
+  };
 }
 
 export interface RecentSubscriptionCharge {
@@ -795,7 +1155,6 @@ export function getRecentSubscriptionCharges(
     let isNewlyAdded = false;
     if (sub.createdAt && sub.createdAt >= cycleStartISO) {
       const daysSinceCreated = diffDays(today, parseISODate(sub.createdAt));
-      // Only surface as recent if it won't already appear in upcoming (next 0..7 days)
       const nextDate = getNextDayOccurrence(sub.billingDay, today);
       const daysUntilNext = diffDays(nextDate, today);
       if (daysSinceCreated >= 0 && daysSinceCreated <= 3 && daysUntilNext > 7) {
@@ -855,7 +1214,6 @@ export function getSubscriptionTimingBadge(
     return { label: 'Reciente', tone: 'recent' };
   }
 
-  // Also check next month occurrence for upcoming within 3 days (month boundary)
   const nextDate = getNextDayOccurrence(sub.billingDay, today);
   const daysUntilNext = diffDays(nextDate, today);
   if (daysUntilNext === 0) return { label: 'Hoy', tone: 'today' };

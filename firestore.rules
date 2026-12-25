@@ -8,15 +8,19 @@ rules_version = '2';
 //    - description: string (required, 1..100 chars)
 //    - category: string (required, 1..40 chars for expense [built-in or custom]; 'Nómina'|'Extra' for income)
 //    - date: string (required, YYYY-MM-DD)
-//    - paymentMethodId: string (required, 1..64 chars)
+//    - paymentMethodId: string (required, 1..64 chars; 'debit' or owned cards/{cardId}; must be 'debit' when type == 'income')
+//    - subscriptionId: string (optional; 1..64 non-newline chars; only allowed when type == 'expense')
 //    - isMsi: bool (optional; when true requires type == 'expense', paymentMethodId != 'debit', and valid msiMonths)
-//    - msiMonths: int (optional; when present requires isMsi == true and value in [3, 6, 9, 12, 18])
+//    - msiMonths: int (optional; required when isMsi == true, 2..48; forbidden when isMsi is false/absent)
+//    - msiPaidMonths: int (optional; only allowed when isMsi == true, 0..msiMonths)
+//    - msiStartCycleKey: string (optional; only allowed when isMsi == true, YYYY-MM)
+//    - msiSettled: bool (optional; only allowed when isMsi == true)
 // 2. Collection cards/{cardId}:
 //    - ownerId: string (required, immutable, 1..128 chars, == request.auth.uid)
 //    - name, bank, color, limit, cutoffDay, paymentDueDay (required)
 //    - bankTemplateId, last4, hideLast4, network, finish, customGradient, nickname, customImageUrl, showTextOverlay (optional)
 // 3. Collection subscriptions/{subscriptionId}:
-//    - ownerId, serviceId, name, category, amount, cycle, billingDay, paymentMethodId, color, badgeText, active (required)
+//    - ownerId, serviceId, name, category, amount, cycle, billingDay, paymentMethodId ('debit' or owned cards/{cardId}), color, badgeText, active (required; ownerId immutable)
 //    - currency, platformId, planId, planName, logoSlug, customLogoUrl (optional)
 //    - isShared, splitCount (2..10), splitMembers (list <= 6, element-validated)
 //    - isTrial, trialEndDate (YYYY-MM-DD)
@@ -29,20 +33,36 @@ rules_version = '2';
 //      * limit: number (required, > 0 && <= 100000000)
 //      * type: optional string ('fixed' | 'variable'; defaults to 'variable' when omitted)
 //      * dueDay: optional int (1..31; only allowed when type == 'fixed')
+//      * paymentMethodId: optional string (1..64 non-newline chars; only allowed when type == 'fixed')
 //      * color: optional hex string (#RRGGBB)
 //      * icon: optional string (14 allowed BudgetIconKey values)
 //    - budgets/{userId}/customCategories/{catId}:
 //      * name: string (required, 1..40 non-newline chars)
 //      * color: string (required, hex #RRGGBB)
 //      * icon: string (required, 14 allowed BudgetIconKey values)
+// 5. Collection cardStatements/{statementId}:
+//    - Document ID on create: deterministic 'stmt_' + request.auth.uid + '_' + cardId + '_' + cycleKey
+//    - ownerId: string (required, immutable, 1..128 chars, == request.auth.uid)
+//    - cardId: string (required, immutable, 1..64 chars matching ^[a-zA-Z0-9_-]{1,64}$, must reference owned cards/{cardId})
+//    - cycleKey: string (required, immutable, YYYY-MM)
+//    - cutoffDate: string (required, YYYY-MM-DD)
+//    - dueDate: string (required, YYYY-MM-DD)
+//    - statementAmount: number (required, 0..100000000)
+//    - mode: string (required, 'override' | 'add')
+//    - paidAmount: number (required, 0..100000000)
+//    - status: string (required, 'pending' | 'paid')
+//    - paidAt: string (optional, YYYY-MM-DD)
+//    - note: string (optional, 0..140 non-newline chars)
+//    - snapshot: map (optional; trackedExpenses, trackedServices, trackedMsi [0..100000000], optional msiIdsAdvanced [list <= 50 of 1..64 char strings])
 //
 // Access Matrix:
-// - transactions/{transactionId}: get/list/delete: owner only; create/update: owner + immutable ownerId + isValidTransaction.
+// - transactions/{transactionId}: get/list/delete: owner only; create/update: owner + immutable ownerId + isValidTransaction + ('debit' or ownsCardAfter(paymentMethodId)).
 // - cards/{cardId}: get/list/delete: owner only; create/update: owner + immutable ownerId + isValidCard.
-// - subscriptions/{subscriptionId}: get/list/delete: owner only; create/update: owner + immutable ownerId + isValidSubscription.
+// - subscriptions/{subscriptionId}: get/list/delete: owner only; create/update: owner + immutable ownerId + isValidSubscription + ('debit' or ownsCardAfter(paymentMethodId)).
 // - budgets/{userId}: get/delete: isOwner(userId) (legacy migration only); list/create/update: denied.
 // - budgets/{userId}/items/{itemId}: get/list/delete: isOwner(userId); create/update: isOwner(userId) + isValidBudgetItemDoc.
 // - budgets/{userId}/customCategories/{catId}: get/list/delete: isOwner(userId); create/update: isOwner(userId) + isValidCustomCategory.
+// - cardStatements/{statementId}: get/list/delete: owner only; create: owner + deterministic statementId + isValidCardStatement + ownsCard(cardId); update: owner + immutable ownerId/cardId/cycleKey + isValidCardStatement.
 // - All other paths: denied by default.
 
 service cloud.firestore {
@@ -68,12 +88,104 @@ service cloud.firestore {
         && val.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
     }
 
+    function isValidCycleKey(val) {
+      return val is string && val.matches('^[0-9]{4}-(0[1-9]|1[0-2])$');
+    }
+
     function isValidHexColor(val) {
       return val is string && val.matches('^#[0-9A-Fa-f]{6}$');
     }
 
     function isValidHttpUrl(val) {
       return val is string && val.size() <= 500 && val.matches('^https?://[^\\s]+$');
+    }
+
+    function isValidCardId(cardId) {
+      return cardId is string && cardId.matches('^[a-zA-Z0-9_-]{1,64}$');
+    }
+
+    function ownsCard(cardId) {
+      return isValidCardId(cardId)
+        && exists(/databases/$(database)/documents/cards/$(cardId))
+        && get(/databases/$(database)/documents/cards/$(cardId)).data.get('ownerId', '') == request.auth.uid;
+    }
+
+    function ownsCardAfter(cardId) {
+      return isValidCardId(cardId)
+        && existsAfter(/databases/$(database)/documents/cards/$(cardId))
+        && getAfter(/databases/$(database)/documents/cards/$(cardId)).data.get('ownerId', '') == request.auth.uid;
+    }
+
+    function isValidMsiId(val) {
+      return val is string && val.size() > 0 && val.size() <= 64;
+    }
+
+    function isValidMsiIdChunk10(arr, n, o) {
+      let i1 = o + 1;
+      let i2 = o + 2;
+      let i3 = o + 3;
+      let i4 = o + 4;
+      let i5 = o + 5;
+      let i6 = o + 6;
+      let i7 = o + 7;
+      let i8 = o + 8;
+      let i9 = o + 9;
+      return (n <= o || isValidMsiId(arr[o]))
+        && (n <= i1 || isValidMsiId(arr[i1]))
+        && (n <= i2 || isValidMsiId(arr[i2]))
+        && (n <= i3 || isValidMsiId(arr[i3]))
+        && (n <= i4 || isValidMsiId(arr[i4]))
+        && (n <= i5 || isValidMsiId(arr[i5]))
+        && (n <= i6 || isValidMsiId(arr[i6]))
+        && (n <= i7 || isValidMsiId(arr[i7]))
+        && (n <= i8 || isValidMsiId(arr[i8]))
+        && (n <= i9 || isValidMsiId(arr[i9]));
+    }
+
+    function isValidMsiIdsList(arr) {
+      let n = arr.size();
+      return n <= 50
+        && (n <= 0 || isValidMsiIdChunk10(arr, n, 0))
+        && (n <= 10 || isValidMsiIdChunk10(arr, n, 10))
+        && (n <= 20 || isValidMsiIdChunk10(arr, n, 20))
+        && (n <= 30 || isValidMsiIdChunk10(arr, n, 30))
+        && (n <= 40 || isValidMsiIdChunk10(arr, n, 40));
+    }
+
+    function isValidCardStatementSnapshot(snap) {
+      return snap.keys().hasAll(['trackedExpenses', 'trackedServices', 'trackedMsi'])
+        && snap.keys().hasOnly(['trackedExpenses', 'trackedServices', 'trackedMsi', 'msiIdsAdvanced'])
+        && snap.trackedExpenses is number && snap.trackedExpenses >= 0 && snap.trackedExpenses <= 100000000
+        && snap.trackedServices is number && snap.trackedServices >= 0 && snap.trackedServices <= 100000000
+        && snap.trackedMsi is number && snap.trackedMsi >= 0 && snap.trackedMsi <= 100000000
+        && (
+          !('msiIdsAdvanced' in snap)
+          || (snap.msiIdsAdvanced is list && isValidMsiIdsList(snap.msiIdsAdvanced))
+        );
+    }
+
+    function isValidCardStatement(data) {
+      return data.keys().hasAll([
+          'ownerId', 'cardId', 'cycleKey', 'cutoffDate', 'dueDate',
+          'statementAmount', 'mode', 'paidAmount', 'status'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'cardId', 'cycleKey', 'cutoffDate', 'dueDate',
+          'statementAmount', 'mode', 'paidAmount', 'status',
+          'paidAt', 'note', 'snapshot'
+        ])
+        && isValidOwnerId(data.ownerId)
+        && isValidCardId(data.cardId)
+        && isValidCycleKey(data.cycleKey)
+        && isValidCalendarDate(data.cutoffDate)
+        && isValidCalendarDate(data.dueDate)
+        && data.statementAmount is number && data.statementAmount >= 0 && data.statementAmount <= 100000000
+        && data.mode in ['override', 'add']
+        && data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= 100000000
+        && data.status in ['pending', 'paid']
+        && (!('paidAt' in data) || isValidCalendarDate(data.paidAt))
+        && (!('note' in data) || (data.note is string && data.note.matches('^[^\\r\\n]{0,140}$')))
+        && (!('snapshot' in data) || (data.snapshot is map && isValidCardStatementSnapshot(data.snapshot)));
     }
 
     function isValidSplitMemberMap(item) {
@@ -83,7 +195,7 @@ service cloud.firestore {
       return item.keys().hasOnly(['id', 'name', 'paidMonthKey'])
         && id is string && id.matches('^[^\\r\\n]{1,40}$')
         && name is string && name.matches('^[^\\r\\n]{1,32}$')
-        && paid is string && paid.matches('^[0-9]{4}-(0[1-9]|1[0-2])$');
+        && isValidCycleKey(paid);
     }
 
     function isValidSplitMember(item) {
@@ -127,17 +239,25 @@ service cloud.firestore {
       let id = item.get('id', '');
       let cat = item.get('category', '');
       let lim = item.get('limit', 0);
+      let budgetType = item.get('type', 'variable');
       let col = item.get('color', '#000000');
       let ico = item.get('icon', 'tag');
       return item is map
-        && item.keys().hasOnly(['id', 'category', 'limit', 'type', 'dueDay', 'color', 'icon'])
+        && item.keys().hasOnly(['id', 'category', 'limit', 'type', 'dueDay', 'paymentMethodId', 'color', 'icon'])
         && id is string && id == itemId && id.matches('^[^\\r\\n]{1,64}$')
         && cat is string && cat.matches('^[^\\r\\n]{1,40}$')
         && lim is number && lim > 0 && lim <= 100000000
         && (
-          item.get('type', 'variable') == 'fixed'
-            ? (!('dueDay' in item) || (item.dueDay is int && item.dueDay >= 1 && item.dueDay <= 31))
-            : (item.get('type', 'variable') == 'variable' && !('dueDay' in item))
+          (
+            budgetType == 'fixed'
+            && (!('dueDay' in item) || (item.dueDay is int && item.dueDay >= 1 && item.dueDay <= 31))
+            && (!('paymentMethodId' in item) || (item.paymentMethodId is string && item.paymentMethodId.matches('^[^\\r\\n]{1,64}$')))
+          )
+          || (
+            budgetType == 'variable'
+            && !('dueDay' in item)
+            && !('paymentMethodId' in item)
+          )
         )
         && col is string && col.matches('^#[0-9A-Fa-f]{6}$')
         && ico is string && ico.matches('^(cart|utensils|car|dumbbell|zap|film|heart|tag|home|plane|paw|gift|graduation|sparkles)$');
@@ -160,7 +280,8 @@ service cloud.firestore {
           'ownerId', 'type', 'amount', 'description', 'category', 'date', 'paymentMethodId'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'type', 'amount', 'description', 'category', 'date', 'paymentMethodId', 'isMsi', 'msiMonths'
+          'ownerId', 'type', 'amount', 'description', 'category', 'date', 'paymentMethodId',
+          'isMsi', 'msiMonths', 'msiPaidMonths', 'msiStartCycleKey', 'msiSettled', 'subscriptionId'
         ])
         && isValidOwnerId(data.ownerId)
         && data.type in ['expense', 'income']
@@ -173,16 +294,40 @@ service cloud.firestore {
         && isValidCalendarDate(data.date)
         && data.paymentMethodId is string && data.paymentMethodId.size() > 0 && data.paymentMethodId.size() <= 64
         && (data.type == 'expense' || data.paymentMethodId == 'debit')
+        && (
+          !('subscriptionId' in data)
+          || (
+            data.type == 'expense'
+            && data.subscriptionId is string
+            && data.subscriptionId.matches('^[^\\r\\n]{1,64}$')
+          )
+        )
         && (!('isMsi' in data) || data.isMsi is bool)
         && (
-          (data.get('isMsi', false) == false && !('msiMonths' in data))
+          (
+            data.get('isMsi', false) == false
+            && !('msiMonths' in data)
+            && !('msiPaidMonths' in data)
+            && !('msiStartCycleKey' in data)
+            && !('msiSettled' in data)
+          )
           || (
             data.get('isMsi', false) == true
             && data.type == 'expense'
             && data.paymentMethodId != 'debit'
             && 'msiMonths' in data
             && data.msiMonths is int
-            && data.msiMonths in [3, 6, 9, 12, 18]
+            && data.msiMonths >= 2
+            && data.msiMonths <= 48
+            && (
+              !('msiPaidMonths' in data)
+              || (data.msiPaidMonths is int && data.msiPaidMonths >= 0 && data.msiPaidMonths <= data.msiMonths)
+            )
+            && (
+              !('msiStartCycleKey' in data)
+              || isValidCycleKey(data.msiStartCycleKey)
+            )
+            && (!('msiSettled' in data) || data.msiSettled is bool)
           )
         );
     }
@@ -235,6 +380,7 @@ service cloud.firestore {
           'isShared', 'splitCount', 'splitMembers', 'isTrial', 'trialEndDate',
           'priceHistory', 'ignoredCatalogPrice', 'markedForCancel'
         ])
+        && isValidOwnerId(data.ownerId)
         && data.serviceId is string && data.serviceId.matches('^[^\\r\\n]{1,40}$')
         && data.name is string && data.name.matches('^[^\\r\\n]{1,50}$')
         && data.category in ['video', 'music_gaming', 'cloud_ai', 'other']
@@ -253,19 +399,18 @@ service cloud.firestore {
         && isValidHttpUrl(data.get('customLogoUrl', 'https://a'))
         && shared is bool
         && (
-          shared
-            ? (
-              'splitCount' in data
-              && data.splitCount is int && data.splitCount >= 2 && data.splitCount <= 10
-              && sm is list && isValidSplitMembers(sm, sm.size())
-            )
-            : (!('splitCount' in data) && !('splitMembers' in data))
+          (
+            shared
+            && 'splitCount' in data
+            && data.splitCount is int && data.splitCount >= 2 && data.splitCount <= 10
+            && sm is list && isValidSplitMembers(sm, sm.size())
+          )
+          || (!shared && !('splitCount' in data) && !('splitMembers' in data))
         )
         && trial is bool
         && (
-          trial
-            ? isValidCalendarDate(data.get('trialEndDate', ''))
-            : !('trialEndDate' in data)
+          (trial && isValidCalendarDate(data.get('trialEndDate', '')))
+          || (!trial && !('trialEndDate' in data))
         )
         && ph is list && isValidPriceHistory(ph, ph.size())
         && icp is number && icp > 0 && icp <= 100000000
@@ -276,11 +421,19 @@ service cloud.firestore {
       allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
       allow create: if isAuthenticated()
         && request.resource.data.get('ownerId', '') == request.auth.uid
-        && isValidTransaction(request.resource.data);
+        && isValidTransaction(request.resource.data)
+        && (
+          request.resource.data.paymentMethodId == 'debit'
+          || ownsCardAfter(request.resource.data.paymentMethodId)
+        );
       allow update: if isAuthenticated()
         && resource.data.ownerId == request.auth.uid
         && areImmutableFieldsUnchanged(['ownerId'])
-        && isValidTransaction(request.resource.data);
+        && isValidTransaction(request.resource.data)
+        && (
+          request.resource.data.paymentMethodId == 'debit'
+          || ownsCardAfter(request.resource.data.paymentMethodId)
+        );
       allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
     }
 
@@ -300,11 +453,19 @@ service cloud.firestore {
       allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
       allow create: if isAuthenticated()
         && request.resource.data.get('ownerId', '') == request.auth.uid
-        && isValidSubscription(request.resource.data);
+        && isValidSubscription(request.resource.data)
+        && (
+          request.resource.data.paymentMethodId == 'debit'
+          || ownsCardAfter(request.resource.data.paymentMethodId)
+        );
       allow update: if isAuthenticated()
         && resource.data.ownerId == request.auth.uid
-        && request.resource.data.get('ownerId', '') == request.auth.uid
-        && isValidSubscription(request.resource.data);
+        && areImmutableFieldsUnchanged(['ownerId'])
+        && isValidSubscription(request.resource.data)
+        && (
+          request.resource.data.paymentMethodId == 'debit'
+          || ownsCardAfter(request.resource.data.paymentMethodId)
+        );
       allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
     }
 
@@ -323,6 +484,20 @@ service cloud.firestore {
         allow create, update: if isOwner(userId)
           && isValidCustomCategory(request.resource.data);
       }
+    }
+
+    match /cardStatements/{statementId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.get('ownerId', '') == request.auth.uid
+        && isValidCardStatement(request.resource.data)
+        && statementId == 'stmt_' + request.auth.uid + '_' + request.resource.data.cardId + '_' + request.resource.data.cycleKey
+        && ownsCard(request.resource.data.cardId);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId', 'cardId', 'cycleKey'])
+        && isValidCardStatement(request.resource.data);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
     }
 
     match /{document=**} {

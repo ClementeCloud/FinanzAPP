@@ -46,7 +46,26 @@
         },
         "msiMonths": {
           "type": "integer",
-          "description": "Number of MSI installments (3, 6, 9, 12, or 18)."
+          "description": "Number of MSI installments (2..48; quick presets 3, 6, 9, 12, 15, 18, 24)."
+        },
+        "msiPaidMonths": {
+          "type": "integer",
+          "description": "Installments already paid (0..msiMonths), including prior installments on in-progress plans and auto-advanced cutoffs."
+        },
+        "msiStartCycleKey": {
+          "type": "string",
+          "description": "Billing cycle YYYY-MM of installment #1.",
+          "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$",
+          "maxLength": 7
+        },
+        "msiSettled": {
+          "type": "boolean",
+          "description": "Whether the MSI plan has been fully settled or liquidated."
+        },
+        "subscriptionId": {
+          "type": "string",
+          "description": "Optional linked Subscription document ID for anti-duplication.",
+          "maxLength": 64
         }
       },
       "required": ["ownerId", "type", "amount", "description", "category", "date", "paymentMethodId"]
@@ -250,7 +269,7 @@
         },
         "priceHistory": {
           "type": "array",
-          "description": "Up to 10 historical price records ({ price, currency, changedAt })."
+          "description": "Up to 5 historical price records ({ price, currency, changedAt })."
         },
         "ignoredCatalogPrice": {
           "type": "number",
@@ -277,7 +296,7 @@
     },
     "UserBudgets": {
       "title": "UserBudgets",
-      "description": "Customizable monthly MXN budget items and user-defined custom expense categories for a single user.",
+      "description": "Customizable monthly MXN budget items (including optional paymentMethodId for fixed budgets) and user-defined custom expense categories for a single user.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -287,14 +306,93 @@
         },
         "items": {
           "type": "array",
-          "description": "Up to 12 user-created monthly budget caps ({ id, category, limit, color?, icon? })."
+          "description": "User-created monthly budget caps ({ id, category, limit, type?, dueDay?, paymentMethodId?, color?, icon? })."
         },
         "customCategories": {
           "type": "array",
-          "description": "Up to 12 user-defined custom expense categories ({ name, color, icon })."
+          "description": "User-defined custom expense categories ({ name, color, icon })."
         }
       },
       "required": ["ownerId", "items", "customCategories"]
+    },
+    "CardStatement": {
+      "title": "CardStatement",
+      "description": "Monthly credit card billing statement record with payment status, calculation mode, and optional immutable closing snapshot.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the statement owner.",
+          "maxLength": 128
+        },
+        "cardId": {
+          "type": "string",
+          "description": "Associated CreditCard document ID.",
+          "maxLength": 64
+        },
+        "cycleKey": {
+          "type": "string",
+          "description": "Billing cycle key YYYY-MM of the cutoff date.",
+          "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$",
+          "maxLength": 7
+        },
+        "cutoffDate": {
+          "type": "string",
+          "description": "Cutoff ISO date YYYY-MM-DD.",
+          "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
+          "maxLength": 10
+        },
+        "dueDate": {
+          "type": "string",
+          "description": "Payment due ISO date YYYY-MM-DD.",
+          "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
+          "maxLength": 10
+        },
+        "statementAmount": {
+          "type": "number",
+          "description": "Official statement amount or adjustment in MXN (>= 0)."
+        },
+        "mode": {
+          "type": "string",
+          "description": "Whether statementAmount overrides tracked spend or adds to it.",
+          "enum": ["override", "add"]
+        },
+        "paidAmount": {
+          "type": "number",
+          "description": "Cumulative amount paid toward this statement in MXN (>= 0)."
+        },
+        "status": {
+          "type": "string",
+          "description": "Current settlement status of the statement.",
+          "enum": ["pending", "paid"]
+        },
+        "paidAt": {
+          "type": "string",
+          "description": "Optional ISO date YYYY-MM-DD when the statement was paid.",
+          "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
+          "maxLength": 10
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional short note.",
+          "maxLength": 140
+        },
+        "snapshot": {
+          "type": "object",
+          "description": "Immutable closing breakdown snapshot ({ trackedExpenses, trackedServices, trackedMsi, msiIdsAdvanced? })."
+        }
+      },
+      "required": [
+        "ownerId",
+        "cardId",
+        "cycleKey",
+        "cutoffDate",
+        "dueDate",
+        "statementAmount",
+        "mode",
+        "paidAmount",
+        "status"
+      ]
     }
   },
   "firestore": {
@@ -313,6 +411,10 @@
     "/budgets/{userId}": {
       "schema": "UserBudgets",
       "description": "User-defined monthly budgets and custom expense categories keyed by owner UID."
+    },
+    "/cardStatements/{statementId}": {
+      "schema": "CardStatement",
+      "description": "Per-user credit card monthly statements, payment tracking, and closing snapshots."
     }
   }
 }

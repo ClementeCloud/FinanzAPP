@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { NotificationCenterModal } from './components/NotificationCenterModal';
-import { QuickEntryModal } from './components/QuickEntryModal';
+import { QuickEntryModal, type QuickEntryPreset } from './components/QuickEntryModal';
 import { RemindersModal } from './components/RemindersModal';
 import { SettingsModal } from './components/SettingsModal';
 import {
@@ -42,11 +42,11 @@ import type {
 } from './types/finance';
 import {
   computeAllCardBanking,
+  computeMonthlyAvailableIncome,
   formatCycleDateShort,
   getRecentSubscriptionCharges,
 } from './utils/cardBilling';
 import {
-  computeCardRadar,
   getExpiringTrials,
   getNextDayOccurrence,
   getSubscriptionGrossMonthlyMxn,
@@ -66,6 +66,7 @@ import {
   slugifyFilename,
   type ReminderPreferences,
 } from './utils/icsGenerator';
+import type { ParsedWorkbook } from './utils/spreadsheetImport';
 import { BudgetsView, type BudgetsSubView } from './views/BudgetsView';
 import { CardsView } from './views/CardsView';
 import { MovementsView } from './views/MovementsView';
@@ -99,10 +100,13 @@ export default function App() {
     updateTransaction,
     deleteTransaction,
     restoreTransaction,
+    convertTransactionToMsi,
+    advanceMsiInstallment,
+    liquidateMsiPlan,
     addCard,
-    addCardsBulk,
     updateCard,
     deleteCard,
+    upsertCardsWithStatements,
     addSubscription,
     updateSubscription,
     deleteSubscription,
@@ -126,11 +130,13 @@ export default function App() {
   const [focusedBudgetId, setFocusedBudgetId] = useState<string | null>(null);
   const [quickEntryOpen, setQuickEntryOpen] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [quickEntryPreset, setQuickEntryPreset] = useState<QuickEntryPreset | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [remindersOpen, setRemindersOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [importTarget, setImportTarget] = useState<ImportTargetMode>('transactions');
+  const [importInitialWorkbook, setImportInitialWorkbook] = useState<ParsedWorkbook | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [undoToast, setUndoToast] = useState<{ message: string; onUndo: () => void } | null>(
     null
@@ -155,7 +161,6 @@ export default function App() {
         if (!cancelled) setCatalog(fresh);
       })
       .catch(() => {
-        // fallback to cached or local catalog
         if (!cancelled && remoteCatalogUrl) {
           void fetchStreamingCatalog()
             .then((local) => {
@@ -172,7 +177,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []); // run once on startup; manual sync button re-fetches on demand
+  }, []);
 
   useEffect(() => {
     if (!toast) return;
@@ -190,7 +195,41 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, [activeTab]);
 
-  // Derived alerts for Dashboard, Subscriptions & Notification Center
+  // SINGLE SOURCE OF TRUTH for all credit cards across Overview, Cards, and Notifications
+  const allCardBanking = useMemo(
+    () =>
+      computeAllCardBanking(
+        state.cards,
+        state.transactions,
+        state.cardStatements,
+        state.subscriptions,
+        state.budgetItems,
+        usdToMxnRate
+      ),
+    [
+      state.cards,
+      state.transactions,
+      state.cardStatements,
+      state.subscriptions,
+      state.budgetItems,
+      usdToMxnRate,
+    ]
+  );
+
+  // Real free monthly income margin (strictly gates optional Bureau tip)
+  const monthlyAvailableIncome = useMemo(
+    () =>
+      computeMonthlyAvailableIncome(
+        state.transactions,
+        state.subscriptions,
+        state.budgetItems,
+        allCardBanking,
+        usdToMxnRate
+      ),
+    [state.transactions, state.subscriptions, state.budgetItems, allCardBanking, usdToMxnRate]
+  );
+
+  // Derived alerts for Subscriptions & Notification Center
   const priceAlerts = useMemo(
     () => detectPriceIncreases(state.subscriptions, catalog, usdToMxnRate),
     [state.subscriptions, catalog, usdToMxnRate]
@@ -214,49 +253,19 @@ export default function App() {
     [state.subscriptions, state.cards, usdToMxnRate]
   );
 
-  const upcomingCardDues = useMemo(() => {
-    const radar = computeCardRadar(
-      state.cards,
-      state.transactions,
-      state.subscriptions,
-      usdToMxnRate
-    );
-    const bankingByCard = new Map(
-      computeAllCardBanking(
-        state.cards,
-        state.transactions,
-        state.cardStatements,
-        state.subscriptions,
-        state.budgetItems,
-        usdToMxnRate
-      ).map((b) => [b.card.id, b])
-    );
-
-    return radar
-      .map((item) => {
-        const bank = bankingByCard.get(item.card.id);
-        if (!bank) return item;
-        const last = bank.lastClosedCycle;
-        if (last.status === 'paid' || last.status === 'empty') {
-          return null;
-        }
-        return {
-          ...item,
-          nextPaymentDate: last.dates.dueDate,
-          daysUntilPayment: Math.max(0, last.daysUntilDue),
-          totalDueThisMonth: last.remainingToPay,
-        };
-      })
-      .filter((item): item is NonNullable<typeof item> => item !== null && item.daysUntilPayment <= 7)
-      .sort((a, b) => a.daysUntilPayment - b.daysUntilPayment);
-  }, [
-    state.cards,
-    state.transactions,
-    state.subscriptions,
-    state.budgetItems,
-    state.cardStatements,
-    usdToMxnRate,
-  ]);
+  // Derived strictly from `allCardBanking` so pending amounts, days & status match 100% everywhere
+  const upcomingCardDues = useMemo(
+    () =>
+      allCardBanking
+        .filter(
+          (b) =>
+            b.lastClosedCycle.status === 'pending' &&
+            b.lastClosedCycle.remainingToPay > 0 &&
+            b.lastClosedCycle.daysUntilDue <= 7
+        )
+        .sort((a, b) => a.lastClosedCycle.daysUntilDue - b.lastClosedCycle.daysUntilDue),
+    [allCardBanking]
+  );
 
   const notificationCount =
     priceAlerts.length +
@@ -445,16 +454,34 @@ export default function App() {
 
   const openNewTransaction = () => {
     setEditingTx(null);
+    setQuickEntryPreset(null);
+    setQuickEntryOpen(true);
+  };
+
+  const openNewMsiForCard = (cardId: string) => {
+    setEditingTx(null);
+    setQuickEntryPreset({ paymentMethodId: cardId, isMsi: true });
     setQuickEntryOpen(true);
   };
 
   const openEditTransaction = (tx: Transaction) => {
     setEditingTx(tx);
+    setQuickEntryPreset(null);
     setQuickEntryOpen(true);
   };
 
-  const openSpreadsheetImport = (target: ImportTargetMode = 'transactions') => {
+  const openDeferTransactionToMsi = (tx: Transaction) => {
+    setEditingTx(tx);
+    setQuickEntryPreset({ paymentMethodId: tx.paymentMethodId, isMsi: true, deferMode: true });
+    setQuickEntryOpen(true);
+  };
+
+  const openSpreadsheetImport = (
+    target: ImportTargetMode = 'transactions',
+    initialWorkbook: ParsedWorkbook | null = null
+  ) => {
     setImportTarget(target);
+    setImportInitialWorkbook(initialWorkbook);
     setImportOpen(true);
   };
 
@@ -499,7 +526,7 @@ export default function App() {
 
   return (
     <div className="ios-shell flex flex-col">
-      {/* Sticky Minimalist Apple Header respecting safe-area-inset-top */}
+      {/* Sticky Minimalist Apple Header with compact '+' button */}
       <header
         className="sticky top-0 z-30 ios-frosted safe-top-header px-4 pb-3"
         style={{ borderBottom: '1px solid var(--border-hairline)' }}
@@ -526,8 +553,18 @@ export default function App() {
             </div>
           </div>
 
-          {/* 3 Minimalist Clean Header Icons (no heavy background circles) */}
+          {/* Clean Header Actions: + Quick Entry, Bell, Privacy, Settings */}
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={openNewTransaction}
+              aria-label="Registrar movimiento"
+              className="h-8 w-8 rounded-full text-white inline-flex items-center justify-center mr-0.5 transition-transform active:scale-90 cursor-pointer shadow-sm"
+              style={{ backgroundColor: 'var(--accent)' }}
+            >
+              <Plus size={18} strokeWidth={2.6} />
+            </button>
+
             <button
               type="button"
               onClick={() => setNotificationsOpen(true)}
@@ -582,8 +619,8 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="flex-1 px-4 pt-4 pb-32 space-y-4">
+      {/* Main Content (clean bottom spacing without floating FAB) */}
+      <main className="flex-1 px-4 pt-4 pb-24 space-y-4">
         {/* Non-blocking Preview Sign-In Banner (shown only when signed out) */}
         {!authLoading && !user && (
           <section
@@ -642,7 +679,7 @@ export default function App() {
             <div className="min-w-0">
               <p className="text-[13.5px] font-semibold">Tu cuenta está lista</p>
               <p className="text-[12px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                Registra tu primer movimiento con + o carga datos de ejemplo en MXN.
+                Registra tu primer movimiento con + arriba o carga datos de ejemplo en MXN.
               </p>
             </div>
             <button
@@ -664,9 +701,9 @@ export default function App() {
           <OverviewView
             transactions={state.transactions}
             cards={state.cards}
+            banking={allCardBanking}
             subscriptions={state.subscriptions}
             budgetItems={state.budgetItems}
-            cardStatements={state.cardStatements}
             usdToMxnRate={usdToMxnRate}
             privacyMode={privacyMode}
             onNavigate={(tab) => {
@@ -691,6 +728,7 @@ export default function App() {
             customCategories={state.customCategories}
             privacyMode={privacyMode}
             onEditTransaction={openEditTransaction}
+            onDeferTransactionToMsi={openDeferTransactionToMsi}
             onDeleteTransaction={handleDeleteTransactionWithUndo}
             onOpenImport={() => openSpreadsheetImport('transactions')}
           />
@@ -699,12 +737,9 @@ export default function App() {
         {activeTab === 'tarjetas' && (
           <CardsView
             cards={state.cards}
-            transactions={state.transactions}
-            subscriptions={state.subscriptions}
-            budgetItems={state.budgetItems}
-            cardStatements={state.cardStatements}
+            banking={allCardBanking}
+            monthlyAvailableIncome={monthlyAvailableIncome}
             customCategories={state.customCategories}
-            usdToMxnRate={usdToMxnRate}
             privacyMode={privacyMode}
             focusedCardId={focusedCardId}
             onClearFocusedCard={() => setFocusedCardId(null)}
@@ -725,26 +760,54 @@ export default function App() {
               showToast('Estado de cuenta guardado');
             }}
             onRecordCardPayment={(params) => {
-              const updated = recordCardStatementPayment(params);
-              showToast(
-                updated.status === 'paid'
-                  ? 'Corte marcado como pagado'
-                  : 'Pago parcial registrado'
-              );
+              const res = recordCardStatementPayment(params);
+              if (res.statement.status === 'paid') {
+                const msiMsg =
+                  res.advancedMsiCount > 0
+                    ? ` · ${res.advancedMsiCount} MSI ${res.advancedMsiCount === 1 ? 'avanzado' : 'avanzados'}${res.settledMsiCount > 0 ? ` (${res.settledMsiCount} liquidado${res.settledMsiCount > 1 ? 's' : ''})` : ''}`
+                    : '';
+                showToast(`Corte marcado como pagado${msiMsg}`);
+              } else {
+                showToast('Pago parcial registrado');
+              }
             }}
             onMarkCycleStatus={(params) => {
-              markCardStatementStatus(params);
-              showToast(
-                params.status === 'paid'
-                  ? 'Periodo marcado como pagado'
-                  : 'Periodo marcado como pendiente'
-              );
+              const res = markCardStatementStatus(params);
+              if (params.status === 'paid') {
+                const msiMsg =
+                  res.advancedMsiCount > 0
+                    ? ` · ${res.advancedMsiCount} MSI ${res.advancedMsiCount === 1 ? 'avanzado' : 'avanzados'}`
+                    : '';
+                showToast(`Periodo marcado como pagado${msiMsg}`);
+              } else {
+                showToast('Periodo marcado como pendiente');
+              }
             }}
             onDeleteCardStatement={(cardId, cycleKey) => {
               deleteCardStatement(cardId, cycleKey);
               showToast('Estado manual eliminado');
             }}
             onEditTransaction={openEditTransaction}
+            onOpenNewMsi={openNewMsiForCard}
+            onDeferToMsi={openDeferTransactionToMsi}
+            onAdvanceMsi={async (plan) => {
+              const res = await advanceMsiInstallment(
+                plan.transaction.id,
+                plan.paidCount,
+                plan.startCycleKey
+              );
+              if (res.ok) {
+                showToast(
+                  res.settled
+                    ? `${plan.transaction.description} liquidado · Línea liberada`
+                    : `Cuota adelantada en ${plan.transaction.description}`
+                );
+              }
+            }}
+            onLiquidateMsi={async (tx) => {
+              const ok = await liquidateMsiPlan(tx.id);
+              if (ok) showToast(`${tx.description} marcado como liquidado`);
+            }}
             onEditSubscription={(subscriptionId) => {
               setBudgetsSegment('suscripciones');
               setFocusedSubscriptionId(subscriptionId);
@@ -858,7 +921,7 @@ export default function App() {
           aria-live="polite"
           className="fixed left-1/2 -translate-x-1/2 z-40 max-w-[360px] text-center px-4 py-2.5 rounded-[18px] text-[12.5px] font-semibold leading-snug shadow-xl pointer-events-none"
           style={{
-            bottom: 'calc(140px + env(safe-area-inset-bottom))',
+            bottom: 'calc(84px + env(safe-area-inset-bottom))',
             backgroundColor: 'var(--text-primary)',
             color: 'var(--bg-canvas)',
           }}
@@ -867,14 +930,14 @@ export default function App() {
         </div>
       )}
 
-      {/* Undo toast (replaces native confirm dialogs, which iOS standalone PWAs block) */}
+      {/* Undo toast */}
       {undoToast && (
         <div
           role="status"
           aria-live="polite"
           className="fixed left-1/2 -translate-x-1/2 z-40 w-[calc(100%-32px)] max-w-[380px] flex items-center justify-between gap-3 pl-4 pr-1.5 py-1.5 rounded-[18px] shadow-xl"
           style={{
-            bottom: 'calc(140px + env(safe-area-inset-bottom))',
+            bottom: 'calc(84px + env(safe-area-inset-bottom))',
             backgroundColor: 'var(--text-primary)',
             color: 'var(--bg-canvas)',
           }}
@@ -896,27 +959,6 @@ export default function App() {
           </button>
         </div>
       )}
-
-      {/* Always-accessible Floating Action Button (+) */}
-      <div
-        className="fixed left-1/2 -translate-x-1/2 w-full max-w-[430px] pointer-events-none z-30 px-4"
-        style={{ bottom: 'calc(78px + env(safe-area-inset-bottom))' }}
-      >
-        <div className="flex justify-end">
-          <button
-            type="button"
-            onClick={openNewTransaction}
-            aria-label="Registro rápido de movimiento"
-            className="pointer-events-auto h-14 w-14 rounded-full text-white flex items-center justify-center transition-transform active:scale-90 hover:scale-[1.03] cursor-pointer"
-            style={{
-              backgroundColor: 'var(--accent)',
-              boxShadow: 'var(--shadow-fab)',
-            }}
-          >
-            <Plus size={26} strokeWidth={2.5} />
-          </button>
-        </div>
-      </div>
 
       {/* Fixed iOS Frosted Tab Bar respecting safe-area-inset-bottom */}
       <nav
@@ -950,17 +992,40 @@ export default function App() {
       {/* Modals */}
       <QuickEntryModal
         open={quickEntryOpen}
-        onClose={() => setQuickEntryOpen(false)}
+        onClose={() => {
+          setQuickEntryOpen(false);
+          setQuickEntryPreset(null);
+        }}
         cards={state.cards}
         customCategories={state.customCategories}
         editingTransaction={editingTx}
+        preset={quickEntryPreset}
         onSave={async (data, existingId) => {
+          if (existingId && quickEntryPreset?.deferMode && data.isMsi && data.msiMonths) {
+            const ok = user
+              ? await updateTransaction({ ...data, id: existingId })
+              : await convertTransactionToMsi(existingId, {
+                  msiMonths: data.msiMonths,
+                  msiPaidMonths: data.msiPaidMonths,
+                  msiStartCycleKey: data.msiStartCycleKey,
+                });
+            if (ok) showToast(`Compra diferida a ${data.msiMonths} MSI`);
+            return;
+          }
           if (existingId && user) {
             const ok = await updateTransaction({ ...data, id: existingId });
             if (ok) showToast('Movimiento actualizado');
           } else {
             const ok = await addTransaction(data);
-            if (ok) showToast(data.type === 'income' ? 'Ingreso registrado' : 'Gasto registrado');
+            if (ok) {
+              showToast(
+                data.type === 'income'
+                  ? 'Ingreso registrado'
+                  : data.isMsi
+                    ? `Plan de ${data.msiMonths} MSI registrado`
+                    : 'Gasto registrado'
+              );
+            }
           }
         }}
         onDelete={async (id) => {
@@ -988,6 +1053,7 @@ export default function App() {
         onSyncCatalogNow={handleSyncCatalogNow}
         onSimulatePriceIncrease={handleSimulatePriceIncrease}
         onOpenSpreadsheetImport={() => openSpreadsheetImport('transactions')}
+        onOpenDriveWorkbook={(wb) => openSpreadsheetImport('transactions', wb)}
         onOpenReminders={() => setRemindersOpen(true)}
         onExportAllCalendar={handleExportAllCalendar}
         onImportState={importState}
@@ -1031,19 +1097,23 @@ export default function App() {
           setFocusedCardId(cardId);
           setActiveTab('tarjetas');
         }}
-        onExportAllCalendar={handleExportAllCalendar}
+        onOpenReminders={() => setRemindersOpen(true)}
       />
 
       <SpreadsheetImportModal
         open={importOpen}
-        onClose={() => setImportOpen(false)}
+        onClose={() => {
+          setImportOpen(false);
+          setImportInitialWorkbook(null);
+        }}
         defaultTarget={importTarget}
+        initialWorkbook={importInitialWorkbook}
         existingTransactions={state.transactions}
         existingCards={state.cards}
+        bankingSummaries={allCardBanking}
         customCategories={state.customCategories}
         onImportTransactions={addTransactionsBulk}
-        onImportCards={addCardsBulk}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onUpsertCards={upsertCardsWithStatements}
         onToast={showToast}
       />
     </div>

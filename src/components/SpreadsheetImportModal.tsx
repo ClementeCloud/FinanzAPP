@@ -2,11 +2,9 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
-  Cloud,
-  Copy,
+  Download,
   FileSpreadsheet,
   FolderOpen,
-  KeyRound,
   Link2,
   Loader2,
   Pencil,
@@ -21,16 +19,15 @@ import {
   type ChangeEvent,
   type DragEvent,
 } from 'react';
-import {
-  getDriveKeyDiagnostics,
-  openGoogleDriveSpreadsheetPicker,
-} from '../lib/googleDrivePicker';
+import type { CardUpsertCreateItem, CardUpsertUpdateItem } from '../store/useFinanceStore';
 import type { CreditCard, CustomCategoryItem, Transaction } from '../types/finance';
+import type { CardBankingSummary } from '../utils/cardBilling';
 import {
   autoDetectCardMapping,
   autoDetectTransactionMapping,
-  buildCardsFromSheet,
+  buildCardsUpsertFromSheet,
   buildTransactionsFromSheet,
+  downloadSimpleCardsTemplate,
   isHtmlPrivacyWall,
   parseCsvText,
   parseGoogleSheetsExportUrl,
@@ -50,16 +47,20 @@ interface SpreadsheetImportModalProps {
   open: boolean;
   onClose: () => void;
   defaultTarget?: ImportTargetMode;
+  initialWorkbook?: ParsedWorkbook | null;
   existingTransactions: Transaction[];
   existingCards: CreditCard[];
+  bankingSummaries?: CardBankingSummary[];
   customCategories?: CustomCategoryItem[];
   onImportTransactions: (items: Omit<Transaction, 'id'>[]) => Promise<boolean>;
-  onImportCards: (items: Omit<CreditCard, 'id'>[]) => Promise<boolean>;
-  onOpenSettings?: () => void;
+  onUpsertCards: (payload: {
+    toCreate: CardUpsertCreateItem[];
+    toUpdate: CardUpsertUpdateItem[];
+  }) => Promise<{ ok: boolean; created: number; updated: number; statementsSaved: number }>;
   onToast: (message: string) => void;
 }
 
-type SourceTab = 'file' | 'sheets' | 'drive';
+type SourceTab = 'file' | 'sheets';
 
 const FILE_ACCEPT =
   '.xlsx,.xls,.csv,.tsv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv';
@@ -67,30 +68,20 @@ const FILE_ACCEPT =
 const SOURCE_OPTIONS: {
   id: SourceTab;
   title: string;
-  shortLabel: string;
   hint: string;
   Icon: typeof Upload;
 }[] = [
   {
     id: 'file',
-    title: '1. Subir Excel/CSV',
-    shortLabel: '1. Excel/CSV',
-    hint: 'Ideal si descargaste un archivo o eliges desde la app Archivos del iPhone.',
+    title: '1. Subir Excel / CSV',
+    hint: 'Compatible con Money_Tarjetas_Simple.xlsx, cualquier Excel o CSV desde iPhone.',
     Icon: Upload,
   },
   {
     id: 'sheets',
     title: '2. Link de Google Sheets',
-    shortLabel: '2. Link Sheets',
-    hint: 'Ideal para hojas compartidas con enlace de lectura sin descargar nada.',
+    hint: 'Pega un enlace compartido (Lector) para leer tus datos directo sin descargar.',
     Icon: Link2,
-  },
-  {
-    id: 'drive',
-    title: '3. Desde Google Drive',
-    shortLabel: '3. Google Drive',
-    hint: 'Ideal para abrir hojas privadas directamente desde tu cuenta de Google.',
-    Icon: Cloud,
   },
 ];
 
@@ -98,12 +89,13 @@ export function SpreadsheetImportModal({
   open,
   onClose,
   defaultTarget = 'transactions',
+  initialWorkbook = null,
   existingTransactions,
   existingCards,
+  bankingSummaries = [],
   customCategories = [],
   onImportTransactions,
-  onImportCards,
-  onOpenSettings,
+  onUpsertCards,
   onToast,
 }: SpreadsheetImportModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -113,7 +105,6 @@ export function SpreadsheetImportModal({
   const [loadingLabel, setLoadingLabel] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
-  const [copiedDomain, setCopiedDomain] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [workbook, setWorkbook] = useState<ParsedWorkbook | null>(null);
@@ -134,8 +125,10 @@ export function SpreadsheetImportModal({
     name: '',
     bank: '',
     limit: '',
+    balance: '',
     cutoffDay: '',
     paymentDueDay: '',
+    status: '',
     last4: '',
     network: '',
   });
@@ -145,7 +138,7 @@ export function SpreadsheetImportModal({
     setTarget(defaultTarget);
     setSourceTab('file');
     setError(null);
-    setWorkbook(null);
+    setWorkbook(initialWorkbook ?? null);
     setSelectedSheetIdx(0);
     setEditableRows([]);
     setExcludedRowIndices(new Set());
@@ -153,7 +146,7 @@ export function SpreadsheetImportModal({
     setSheetUrl('');
     setLoadingLabel(null);
     setIsDragging(false);
-  }, [open, defaultTarget]);
+  }, [open, defaultTarget, initialWorkbook]);
 
   const activeSheet: ParsedSheet | null = workbook?.sheets[selectedSheetIdx] ?? null;
 
@@ -190,9 +183,9 @@ export function SpreadsheetImportModal({
 
   const cardResult = useMemo(() => {
     if (!activeSheet || target !== 'cards') {
-      return { toImport: [], duplicateCount: 0, skippedInvalid: 0 };
+      return { toCreate: [], toUpdate: [], warnings: [], skippedInvalid: 0 };
     }
-    return buildCardsFromSheet(activeRowsForImport, cardMap, existingCards);
+    return buildCardsUpsertFromSheet(activeRowsForImport, cardMap, existingCards);
   }, [activeSheet, target, activeRowsForImport, cardMap, existingCards]);
 
   const loadWorkbook = (wb: ParsedWorkbook) => {
@@ -203,6 +196,15 @@ export function SpreadsheetImportModal({
     setError(null);
     setWorkbook(wb);
     setSelectedSheetIdx(0);
+    // Auto-select "Tarjetas" target when sheet is clearly a cards sheet
+    const firstSheetName = wb.sheets[0].name.toLowerCase();
+    const detectedCardMap = autoDetectCardMapping(wb.sheets[0].headers);
+    if (
+      firstSheetName.includes('tarjeta') ||
+      (detectedCardMap.bank && detectedCardMap.limit && !autoDetectTransactionMapping(wb.sheets[0].headers).date)
+    ) {
+      setTarget('cards');
+    }
     onToast(`Archivo cargado: ${wb.sheets[0].rows.length} filas detectadas`);
   };
 
@@ -215,7 +217,7 @@ export function SpreadsheetImportModal({
       loadWorkbook(wb);
     } catch {
       setError(
-        'No se pudo leer el archivo. Verifica que sea un Excel (.xlsx, .xls) o CSV (.csv) válido y no esté protegido con contraseña.'
+        'No se pudo leer el archivo. Verifica que sea un Excel (.xlsx, .xls) o CSV (.csv) válido y sin contraseña.'
       );
     } finally {
       setLoadingLabel(null);
@@ -289,20 +291,9 @@ export function SpreadsheetImportModal({
     }
   };
 
-  const handleOpenDrivePicker = async () => {
-    setError(null);
-    setLoadingLabel('Conectando con Drive...');
-    try {
-      const picked = await openGoogleDriveSpreadsheetPicker();
-      if (picked) {
-        setLoadingLabel('Procesando hoja...');
-        loadWorkbook(parseWorkbookBuffer(picked.buffer, picked.fileName));
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo abrir Google Drive Picker.');
-    } finally {
-      setLoadingLabel(null);
-    }
+  const handleDownloadTemplate = () => {
+    downloadSimpleCardsTemplate(existingCards, bankingSummaries);
+    onToast('Plantilla Money_Tarjetas_Simple.xlsx descargada');
   };
 
   const handleChangeHeaderRow = (newHeaderRowIdx: number) => {
@@ -333,17 +324,6 @@ export function SpreadsheetImportModal({
     });
   };
 
-  const handleCopyOrigin = async (origin: string) => {
-    try {
-      await navigator.clipboard.writeText(origin);
-      setCopiedDomain(true);
-      onToast('Dominio copiado al portapapeles');
-      window.setTimeout(() => setCopiedDomain(false), 2000);
-    } catch {
-      onToast('Copia manualmente el dominio mostrado');
-    }
-  };
-
   const handleConfirmImport = async () => {
     setImporting(true);
     setError(null);
@@ -361,15 +341,24 @@ export function SpreadsheetImportModal({
           onClose();
         }
       } else {
-        if (cardResult.toImport.length === 0) {
-          setError('No hay tarjetas nuevas para importar (revisa Nombre, Banco y Límite).');
+        const totalCards = cardResult.toUpdate.length + cardResult.toCreate.length;
+        if (totalCards === 0) {
+          setError('No se detectaron tarjetas válidas (revisa Banco, Tarjeta y Límite).');
           return;
         }
-        const ok = await onImportCards(cardResult.toImport);
-        if (ok) {
-          onToast(
-            `${cardResult.toImport.length} ${cardResult.toImport.length === 1 ? 'tarjeta importada' : 'tarjetas importadas'}`
-          );
+        const res = await onUpsertCards({
+          toCreate: cardResult.toCreate,
+          toUpdate: cardResult.toUpdate,
+        });
+        if (res.ok) {
+          const parts: string[] = [];
+          if (res.updated > 0) {
+            parts.push(`${res.updated} ${res.updated === 1 ? 'tarjeta actualizada' : 'tarjetas actualizadas'}`);
+          }
+          if (res.created > 0) {
+            parts.push(`${res.created} ${res.created === 1 ? 'nueva' : 'nuevas'}`);
+          }
+          onToast(parts.join(' · ') || 'Tarjetas sincronizadas');
           onClose();
         }
       }
@@ -378,25 +367,87 @@ export function SpreadsheetImportModal({
     }
   };
 
-  const driveDiag = getDriveKeyDiagnostics();
   const isBusy = Boolean(loadingLabel) || importing;
-  const readyCount = target === 'transactions' ? txResult.toImport.length : cardResult.toImport.length;
-  const dupCount = target === 'transactions' ? txResult.duplicateCount : cardResult.duplicateCount;
-  const skippedCount =
-    target === 'transactions' ? txResult.skippedInvalid : cardResult.skippedInvalid;
-  const previewLimit = showAllPreviewRows ? Math.min(25, editableRows.length) : Math.min(6, editableRows.length);
+  const totalCardActions = cardResult.toUpdate.length + cardResult.toCreate.length;
+  const readyCount = target === 'transactions' ? txResult.toImport.length : totalCardActions;
+  const previewLimit = showAllPreviewRows
+    ? Math.min(25, editableRows.length)
+    : Math.min(6, editableRows.length);
 
   return (
     <BottomSheetDialog
       open={open}
       onClose={onClose}
       title="Importar hojas de cálculo"
-      subtitle="Excel (.xlsx/.xls), CSV, Google Sheets o Google Drive"
+      subtitle="Excel (.xlsx), CSV o Google Sheets"
     >
       <div className="space-y-4">
         {!activeSheet ? (
           <>
-            {/* 3 Guided Visual Source Cards */}
+            {/* Target Selector right on Step 1 */}
+            <div
+              className="grid grid-cols-2 p-1 rounded-[13px]"
+              style={{ backgroundColor: 'var(--bg-grouped)' }}
+            >
+              {(
+                [
+                  { id: 'transactions', label: 'Movimientos' },
+                  { id: 'cards', label: 'Tarjetas' },
+                ] as const
+              ).map((item) => {
+                const active = target === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setTarget(item.id)}
+                    className="min-h-[38px] rounded-[9px] text-[13px] font-semibold transition-all cursor-pointer"
+                    style={{
+                      backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
+                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                      boxShadow: active ? '0 1px 3px rgba(0,0,0,0.16)' : 'none',
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Official Simple Cards Template Download Button */}
+            {target === 'cards' && (
+              <div
+                className="rounded-[16px] p-3.5 flex items-center justify-between gap-3"
+                style={{
+                  backgroundColor: 'var(--positive-soft)',
+                  border: '1px solid rgba(48, 209, 88, 0.25)',
+                }}
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="text-[13px] font-semibold leading-snug">
+                    Plantilla oficial con tus tarjetas
+                  </p>
+                  <p className="text-[11.5px] mt-0.5 leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                    Edita tus saldos y vuelve a subirla sin duplicar ni borrar MSI.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDownloadTemplate}
+                  className="h-9 px-3 rounded-full text-[12px] font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer active:scale-95"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    color: 'var(--positive)',
+                    border: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  <Download size={14} />
+                  Plantilla .xlsx
+                </button>
+              </div>
+            )}
+
+            {/* 2 Clean Source Methods ONLY: Excel/CSV & Google Sheets Link */}
             <div className="space-y-2" role="tablist" aria-label="Métodos de importación">
               {SOURCE_OPTIONS.map(({ id, title, hint, Icon }) => {
                 const active = sourceTab === id;
@@ -441,7 +492,7 @@ export function SpreadsheetImportModal({
               })}
             </div>
 
-            {/* Option 1: Upload File (with Drag & Drop + broad iOS accept) */}
+            {/* Option 1: Upload File */}
             {sourceTab === 'file' && (
               <div
                 onDragOver={(e) => {
@@ -472,8 +523,8 @@ export function SpreadsheetImportModal({
                     className="text-[12px] mt-1 leading-relaxed"
                     style={{ color: 'var(--text-secondary)' }}
                   >
-                    Soporta <strong>.xlsx, .xls, .csv y .tsv</strong> con acentos UTF-8, múltiples
-                    hojas y fechas de Excel.
+                    Soporta <strong>.xlsx, .xls, .csv y .tsv</strong>. Detectamos encabezados y
+                    actualizamos tarjetas existentes automáticamente.
                   </p>
                 </div>
                 <input
@@ -519,8 +570,8 @@ export function SpreadsheetImportModal({
                     className="text-[12px] leading-snug mb-2.5"
                     style={{ color: 'var(--text-secondary)' }}
                   >
-                    Detectamos automáticamente el ID y la pestaña (<code>gid</code>) y respetamos
-                    montos con comas como <strong>&quot;$1,500.00&quot;</strong>.
+                    Detectamos el ID y pestaña automáticamente y respetamos montos como{' '}
+                    <strong>&quot;$1,500.00&quot;</strong>.
                   </p>
                   <input
                     id="sheets-url-input"
@@ -531,7 +582,7 @@ export function SpreadsheetImportModal({
                       setSheetUrl(e.target.value);
                       setError(null);
                     }}
-                    className="w-full rounded-[12px] px-3.5 py-2.5 text-[13.5px] outline-none"
+                    className="w-full rounded-[12px] px-3.5 py-2.5 text-[15px] outline-none"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       border: '1px solid var(--border-hairline)',
@@ -553,140 +604,9 @@ export function SpreadsheetImportModal({
                 </button>
               </div>
             )}
-
-            {/* Option 3: Google Drive Direct Picker + Key Diagnostics */}
-            {sourceTab === 'drive' && (
-              <div
-                className="rounded-[18px] p-4 space-y-3"
-                style={{
-                  backgroundColor: 'var(--bg-card-subtle)',
-                  border: '1px solid var(--border-hairline)',
-                }}
-              >
-                {/* Key Diagnostics Status */}
-                <div
-                  className="rounded-[13px] p-3 space-y-2 text-[12px]"
-                  style={{
-                    backgroundColor: 'var(--bg-surface)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  <p
-                    className="text-[11px] font-bold uppercase tracking-[0.05em]"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    Diagnóstico de llaves de Google
-                  </p>
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span>
-                        {driveDiag.hasClientId ? '✅ Client ID detectado' : '❌ Falta Client ID'}
-                      </span>
-                      <span
-                        className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full"
-                        style={{
-                          backgroundColor: driveDiag.hasClientId
-                            ? 'var(--positive-soft)'
-                            : 'var(--danger-soft)',
-                          color: driveDiag.hasClientId ? 'var(--positive)' : 'var(--danger)',
-                        }}
-                      >
-                        {driveDiag.clientIdSource === 'env'
-                          ? '.env'
-                          : driveDiag.clientIdSource === 'local'
-                            ? 'Ajustes'
-                            : 'Faltante'}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span>
-                        {driveDiag.hasApiKey ? '✅ API Key detectada' : '❌ Falta API Key'}
-                      </span>
-                      <span
-                        className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full"
-                        style={{
-                          backgroundColor: driveDiag.hasApiKey
-                            ? 'var(--positive-soft)'
-                            : 'var(--danger-soft)',
-                          color: driveDiag.hasApiKey ? 'var(--positive)' : 'var(--danger)',
-                        }}
-                      >
-                        {driveDiag.apiKeySource === 'env'
-                          ? '.env'
-                          : driveDiag.apiKeySource === 'local'
-                            ? 'Ajustes'
-                            : 'Faltante'}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Current Origin + Copy button for Google Cloud Console */}
-                  <div
-                    className="pt-2 space-y-1.5"
-                    style={{ borderTop: '1px solid var(--border-hairline)' }}
-                  >
-                    <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                      Dominio autorizado para pegar en Google Cloud Console:
-                    </p>
-                    <div className="flex items-center gap-1.5">
-                      <code
-                        className="flex-1 text-[11px] px-2.5 py-1.5 rounded-[9px] truncate"
-                        style={{ backgroundColor: 'var(--bg-grouped)' }}
-                      >
-                        {driveDiag.currentOrigin}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => handleCopyOrigin(driveDiag.currentOrigin)}
-                        className="inline-flex items-center gap-1 px-2.5 min-h-[34px] rounded-[9px] text-[11.5px] font-semibold shrink-0 cursor-pointer active:scale-95"
-                        style={{
-                          backgroundColor: 'var(--accent-soft)',
-                          color: 'var(--accent)',
-                        }}
-                      >
-                        {copiedDomain ? <Check size={13} /> : <Copy size={13} />}
-                        {copiedDomain ? 'Copiado' : 'Copiar dominio'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    disabled={!driveDiag.isConfigured || isBusy}
-                    onClick={handleOpenDrivePicker}
-                    className="btn-primary w-full"
-                  >
-                    {loadingLabel ? (
-                      <Loader2 size={17} className="animate-spin" />
-                    ) : (
-                      <Cloud size={17} />
-                    )}
-                    {loadingLabel || 'Conectar Drive'}
-                  </button>
-
-                  {onOpenSettings && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        window.setTimeout(() => onOpenSettings(), 180);
-                      }}
-                      className="btn-secondary w-full"
-                    >
-                      <KeyRound size={16} style={{ color: 'var(--accent)' }} />
-                      {driveDiag.isConfigured
-                        ? 'Editar llaves de Google en Ajustes'
-                        : 'Configurar llaves en Ajustes'}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
           </>
         ) : (
-          /* Step 2: Sheet selector + Header Row Picker + Editable Preview + Mapping */
+          /* Step 2: Preview + Smart Mapping + Upsert Confirmation */
           <div className="space-y-4">
             {/* Loaded File Header */}
             <div
@@ -710,7 +630,7 @@ export function SpreadsheetImportModal({
                 style={{ backgroundColor: 'var(--bg-grouped)', color: 'var(--accent)' }}
               >
                 <RefreshCw size={12.5} />
-                Cambiar archivo
+                Cambiar
               </button>
             </div>
 
@@ -721,7 +641,7 @@ export function SpreadsheetImportModal({
                   className="block text-[11.5px] font-semibold"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  Pestaña a importar ({workbook.sheets.length} hojas detectadas)
+                  Pestaña ({workbook.sheets.length} hojas detectadas)
                 </span>
                 <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
                   {workbook.sheets.map((s, idx) => (
@@ -771,57 +691,51 @@ export function SpreadsheetImportModal({
                     border: '1px solid var(--border-hairline)',
                   }}
                 >
-                  {activeSheet.rawMatrix.slice(0, Math.min(12, activeSheet.rawMatrix.length - 1)).map((row, idx) => {
-                    const preview = row
-                      .filter(Boolean)
-                      .slice(0, 3)
-                      .join(' · ')
-                      .slice(0, 32);
-                    return (
-                      <option key={idx} value={idx}>
-                        Fila {idx + 1}: {preview || '(vacía)'}
-                      </option>
-                    );
-                  })}
+                  {activeSheet.rawMatrix
+                    .slice(0, Math.min(12, activeSheet.rawMatrix.length - 1))
+                    .map((row, idx) => {
+                      const preview = row
+                        .filter(Boolean)
+                        .slice(0, 3)
+                        .join(' · ')
+                        .slice(0, 32);
+                      return (
+                        <option key={idx} value={idx}>
+                          Fila {idx + 1}: {preview || '(vacía)'}
+                        </option>
+                      );
+                    })}
                 </select>
               </div>
             )}
 
-            {/* Target Mode Toggle: Movimientos vs Tarjetas */}
-            <div>
-              <span
-                className="block text-[12px] font-medium mb-1.5"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                ¿Cómo deseas importar esta hoja?
-              </span>
-              <div
-                className="grid grid-cols-2 p-1 rounded-[13px]"
-                style={{ backgroundColor: 'var(--bg-grouped)' }}
-              >
-                {(
-                  [
-                    { id: 'transactions', label: 'Movimientos' },
-                    { id: 'cards', label: 'Tarjetas' },
-                  ] as const
-                ).map((item) => {
-                  const active = target === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setTarget(item.id)}
-                      className="min-h-[38px] rounded-[9px] text-[13px] font-semibold transition-all cursor-pointer"
-                      style={{
-                        backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
-                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                      }}
-                    >
-                      {item.label}
-                    </button>
-                  );
-                })}
-              </div>
+            {/* Target Mode Toggle */}
+            <div
+              className="grid grid-cols-2 p-1 rounded-[13px]"
+              style={{ backgroundColor: 'var(--bg-grouped)' }}
+            >
+              {(
+                [
+                  { id: 'transactions', label: 'Movimientos' },
+                  { id: 'cards', label: 'Tarjetas' },
+                ] as const
+              ).map((item) => {
+                const active = target === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setTarget(item.id)}
+                    className="min-h-[38px] rounded-[9px] text-[13px] font-semibold transition-all cursor-pointer"
+                    style={{
+                      backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
+                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
             </div>
 
             {/* Editable Preview Table */}
@@ -964,11 +878,13 @@ export function SpreadsheetImportModal({
                 <div className="grid grid-cols-2 gap-2.5">
                   {(
                     [
-                      { key: 'name', label: 'Nombre *' },
-                      { key: 'bank', label: 'Banco *' },
+                      { key: 'bank', label: 'Banco' },
+                      { key: 'name', label: 'Tarjeta *' },
                       { key: 'limit', label: 'Límite MXN *' },
+                      { key: 'balance', label: 'Saldo actual' },
                       { key: 'cutoffDay', label: 'Día de corte' },
                       { key: 'paymentDueDay', label: 'Día de pago' },
+                      { key: 'status', label: 'Estado (Pagado/Pend.)' },
                       { key: 'last4', label: 'Últimos 4 dígitos' },
                     ] as const
                   ).map(({ key, label }) => (
@@ -1001,26 +917,105 @@ export function SpreadsheetImportModal({
               )}
             </div>
 
-            {/* Deduplication Summary Pill */}
-            <div
-              className="rounded-[14px] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]"
-              style={{
-                backgroundColor: readyCount > 0 ? 'var(--positive-soft)' : 'var(--warning-soft)',
-              }}
-            >
-              <span
-                className="inline-flex items-center gap-1.5 font-semibold"
-                style={{ color: readyCount > 0 ? 'var(--positive)' : 'var(--warning)' }}
+            {/* Smart Upsert / Deduplication Summary */}
+            {target === 'cards' ? (
+              <div className="space-y-2">
+                <div
+                  className="rounded-[14px] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+                  style={{
+                    backgroundColor: totalCardActions > 0 ? 'var(--positive-soft)' : 'var(--warning-soft)',
+                  }}
+                >
+                  <span
+                    className="inline-flex items-center gap-1.5 font-semibold"
+                    style={{ color: totalCardActions > 0 ? 'var(--positive)' : 'var(--warning)' }}
+                  >
+                    <CheckCircle2 size={15} />
+                    {cardResult.toUpdate.length}{' '}
+                    {cardResult.toUpdate.length === 1 ? 'tarjeta a actualizar' : 'tarjetas a actualizar'}
+                    {' · '}
+                    {cardResult.toCreate.length} {cardResult.toCreate.length === 1 ? 'nueva' : 'nuevas'}
+                  </span>
+                  {cardResult.skippedInvalid > 0 && (
+                    <span style={{ color: 'var(--text-secondary)' }}>
+                      {cardResult.skippedInvalid} omitidas
+                    </span>
+                  )}
+                </div>
+
+                {/* Friendly list of matched vs new cards */}
+                {totalCardActions > 0 && (
+                  <div
+                    className="rounded-[13px] p-2.5 space-y-1.5 text-[11.5px]"
+                    style={{
+                      backgroundColor: 'var(--bg-card-subtle)',
+                      border: '1px solid var(--border-hairline)',
+                    }}
+                  >
+                    {cardResult.toUpdate.map((u) => (
+                      <div key={u.existingCard.id} className="flex items-center justify-between gap-2">
+                        <span className="font-semibold truncate">{u.existingCard.name}</span>
+                        <span
+                          className="text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0"
+                          style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+                        >
+                          Actualizar
+                        </span>
+                      </div>
+                    ))}
+                    {cardResult.toCreate.map((c, idx) => (
+                      <div key={`${c.card.name}-${idx}`} className="flex items-center justify-between gap-2">
+                        <span className="font-semibold truncate">{c.card.name}</span>
+                        <span
+                          className="text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0"
+                          style={{ backgroundColor: 'var(--positive-soft)', color: 'var(--positive)' }}
+                        >
+                          Nueva
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Friendly missing Dia_Pago warnings */}
+                {cardResult.warnings.length > 0 && (
+                  <div
+                    className="rounded-[13px] px-3 py-2.5 space-y-1 text-[11.5px]"
+                    style={{
+                      backgroundColor: 'var(--warning-soft)',
+                      color: 'var(--warning)',
+                    }}
+                  >
+                    {cardResult.warnings.map((w, idx) => (
+                      <p key={idx} className="flex items-start gap-1.5 leading-snug">
+                        <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+                        <span>{w}</span>
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div
+                className="rounded-[14px] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+                style={{
+                  backgroundColor: readyCount > 0 ? 'var(--positive-soft)' : 'var(--warning-soft)',
+                }}
               >
-                <CheckCircle2 size={15} />
-                {readyCount} {readyCount === 1 ? 'registro listo' : 'registros listos'}
-              </span>
-              <span style={{ color: 'var(--text-secondary)' }}>
-                {dupCount > 0 ? `${dupCount} dup.` : ''}
-                {dupCount > 0 && skippedCount > 0 ? ' · ' : ''}
-                {skippedCount > 0 ? `${skippedCount} sin monto/datos` : ''}
-              </span>
-            </div>
+                <span
+                  className="inline-flex items-center gap-1.5 font-semibold"
+                  style={{ color: readyCount > 0 ? 'var(--positive)' : 'var(--warning)' }}
+                >
+                  <CheckCircle2 size={15} />
+                  {readyCount} {readyCount === 1 ? 'movimiento listo' : 'movimientos listos'}
+                </span>
+                <span style={{ color: 'var(--text-secondary)' }}>
+                  {txResult.duplicateCount > 0 ? `${txResult.duplicateCount} dup.` : ''}
+                  {txResult.duplicateCount > 0 && txResult.skippedInvalid > 0 ? ' · ' : ''}
+                  {txResult.skippedInvalid > 0 ? `${txResult.skippedInvalid} sin monto` : ''}
+                </span>
+              </div>
+            )}
 
             <button
               type="button"
@@ -1030,16 +1025,10 @@ export function SpreadsheetImportModal({
             >
               {importing ? <Loader2 size={17} className="animate-spin" /> : <Check size={17} />}
               {importing
-                ? 'Importando registros...'
-                : `Importar ${readyCount} ${
-                    target === 'transactions'
-                      ? readyCount === 1
-                        ? 'movimiento'
-                        : 'movimientos'
-                      : readyCount === 1
-                        ? 'tarjeta'
-                        : 'tarjetas'
-                  }`}
+                ? 'Sincronizando...'
+                : target === 'cards'
+                  ? `Confirmar (${cardResult.toUpdate.length} act. · ${cardResult.toCreate.length} nuevas)`
+                  : `Importar ${readyCount} ${readyCount === 1 ? 'movimiento' : 'movimientos'}`}
             </button>
           </div>
         )}

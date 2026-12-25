@@ -161,7 +161,9 @@ export function CardCycleDetailModal({
                 Comparativa del corte
               </span>
               <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                {cycle.statement.mode === 'override' ? 'Saldo exacto' : 'Sumado a gastos'}
+                {cycle.statement.mode === 'override'
+                  ? 'Monto oficial del corte'
+                  : 'Ajuste adicional'}
               </span>
             </div>
 
@@ -184,6 +186,44 @@ export function CardCycleDetailModal({
                 </span>
               )}
             </p>
+
+            {cycle.statement.snapshot && cycle.status === 'paid' && (
+              <div
+                className="grid grid-cols-3 gap-2 pt-1.5 text-[11px]"
+                style={{ borderTop: '1px solid var(--border-hairline)' }}
+              >
+                <div>
+                  <span className="block" style={{ color: 'var(--text-secondary)' }}>
+                    Gastos al cierre
+                  </span>
+                  <Money
+                    amount={cycle.statement.snapshot.trackedExpenses}
+                    privacyMode={privacyMode}
+                    className="font-semibold tabular-nums"
+                  />
+                </div>
+                <div>
+                  <span className="block" style={{ color: 'var(--text-secondary)' }}>
+                    Servicios
+                  </span>
+                  <Money
+                    amount={cycle.statement.snapshot.trackedServices}
+                    privacyMode={privacyMode}
+                    className="font-semibold tabular-nums"
+                  />
+                </div>
+                <div className="text-right">
+                  <span className="block" style={{ color: 'var(--text-secondary)' }}>
+                    MSI del corte
+                  </span>
+                  <Money
+                    amount={cycle.statement.snapshot.trackedMsi}
+                    privacyMode={privacyMode}
+                    className="font-semibold tabular-nums"
+                  />
+                </div>
+              </div>
+            )}
 
             {absDelta >= 0.5 && (
               <p

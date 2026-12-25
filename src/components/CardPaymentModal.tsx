@@ -1,5 +1,7 @@
-import { CheckCircle2 } from 'lucide-react';
+import { CheckCircle2, Layers } from 'lucide-react';
 import { useEffect, useId, useState, type FormEvent } from 'react';
+import type { CycleMsiAdvanceTarget } from '../store/useFinanceStore';
+import type { CardStatementSnapshot } from '../types/finance';
 import { formatCycleDateShort, type CardBillingCycleSummary } from '../utils/cardBilling';
 import { sanitizeDecimalInput } from '../utils/format';
 import { BottomSheetDialog } from './BottomSheetDialog';
@@ -18,6 +20,8 @@ interface CardPaymentModalProps {
     effectiveCycleAmount: number;
     paymentAmount: number;
     markFullyPaid: boolean;
+    snapshot?: Omit<CardStatementSnapshot, 'msiIdsAdvanced'>;
+    msiPlansInCycle?: CycleMsiAdvanceTarget[];
   }) => void;
 }
 
@@ -43,6 +47,14 @@ export function CardPaymentModal({
   }, [open, cycle]);
 
   if (!cycle) return null;
+
+  const alreadyAdvanced = new Set(cycle.statement?.snapshot?.msiIdsAdvanced ?? []);
+  const msiToAdvanceCount = cycle.msiInstallments.filter(
+    (m) => !alreadyAdvanced.has(m.transaction.id)
+  ).length;
+  const parsedAmount = Number.parseFloat(amountInput);
+  const willMarkFullyPaid =
+    paymentMode === 'full' || (Number.isFinite(parsedAmount) && parsedAmount >= pendingAmount - 0.005);
 
   const handleSelectMode = (next: 'full' | 'partial') => {
     setPaymentMode(next);
@@ -70,6 +82,17 @@ export function CardPaymentModal({
       effectiveCycleAmount: cycle.cycleAmount,
       paymentAmount: amount,
       markFullyPaid: isFull,
+      snapshot: {
+        trackedExpenses: cycle.trackedPureExpenses,
+        trackedServices: cycle.linkedServicesTotal,
+        trackedMsi: cycle.trackedMsiDue,
+      },
+      msiPlansInCycle: cycle.msiInstallments.map((m) => ({
+        txId: m.transaction.id,
+        currentPaidCount: m.paidCount,
+        installmentNumber: m.installmentNumber,
+        startCycleKey: m.startCycleKey,
+      })),
     });
     onClose();
   };
@@ -78,7 +101,7 @@ export function CardPaymentModal({
     <BottomSheetDialog
       open={open}
       onClose={onClose}
-      title="Registrar pago de tarjeta"
+      title="Marcar corte como pagado"
       subtitle={`${cycle.card.name} · Corte ${formatCycleDateShort(cycle.dates.cutoffDate)}`}
     >
       <form id={formId} onSubmit={handleSubmit} noValidate className="space-y-4">
@@ -194,13 +217,30 @@ export function CardPaymentModal({
             </p>
           )}
           <p className="text-[11.5px] mt-1.5 leading-snug" style={{ color: 'var(--text-secondary)' }}>
-            El pago se descuenta de tu deuda pendiente y libera automáticamente tu crédito disponible.
+            El pago se archiva en el historial de cortes y libera automáticamente tu crédito
+            disponible.
           </p>
         </div>
 
+        {willMarkFullyPaid && msiToAdvanceCount > 0 && (
+          <div
+            className="rounded-[13px] px-3 py-2.5 flex items-start gap-2 text-[12px] leading-snug"
+            style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+          >
+            <Layers size={14} className="shrink-0 mt-0.5" />
+            <span>
+              También avanzará <strong>+1 cuota</strong> en{' '}
+              {msiToAdvanceCount === 1
+                ? '1 plan MSI activo'
+                : `${msiToAdvanceCount} planes MSI activos`}{' '}
+              de este corte (y liquidará los que lleguen a su última mensualidad).
+            </span>
+          </div>
+        )}
+
         <button type="submit" className="btn-primary w-full">
           <CheckCircle2 size={16} />
-          Confirmar pago
+          {willMarkFullyPaid ? 'Confirmar pago total' : 'Registrar pago parcial'}
         </button>
       </form>
     </BottomSheetDialog>

@@ -3,22 +3,21 @@ import { useMemo } from 'react';
 import { Money } from '../components/Money';
 import type {
   BudgetItem,
-  CardStatement,
   CreditCard,
   Subscription,
   TabId,
   Transaction,
 } from '../types/finance';
-import { computeAllCardBanking, formatCycleDateShort } from '../utils/cardBilling';
+import { formatCycleDateShort, type CardBankingSummary } from '../utils/cardBilling';
 import { computeMonthlySummary, getSubscriptionMonthlyAmount } from '../utils/creditRadar';
 import { formatMonthLabel, getMonthKey } from '../utils/format';
 
 interface OverviewViewProps {
   transactions: Transaction[];
   cards: CreditCard[];
+  banking: CardBankingSummary[];
   subscriptions: Subscription[];
   budgetItems: BudgetItem[];
-  cardStatements: CardStatement[];
   usdToMxnRate: number;
   privacyMode: boolean;
   onNavigate: (tab: TabId) => void;
@@ -29,9 +28,9 @@ interface OverviewViewProps {
 export function OverviewView({
   transactions,
   cards,
+  banking,
   subscriptions,
   budgetItems,
-  cardStatements,
   usdToMxnRate,
   privacyMode,
   onNavigate,
@@ -43,19 +42,6 @@ export function OverviewView({
   const summary = useMemo(
     () => computeMonthlySummary(transactions, cards, currentMonthKey),
     [transactions, cards, currentMonthKey]
-  );
-
-  const banking = useMemo(
-    () =>
-      computeAllCardBanking(
-        cards,
-        transactions,
-        cardStatements,
-        subscriptions,
-        budgetItems,
-        usdToMxnRate
-      ),
-    [cards, transactions, cardStatements, subscriptions, budgetItems, usdToMxnRate]
   );
 
   const cardsCutoffSummary = useMemo(() => {
@@ -219,7 +205,7 @@ export function OverviewView({
         </div>
       </section>
 
-      {/* 2. Tarjetas · Próximo pago al corte */}
+      {/* 2. Tarjetas · Pago al corte */}
       <button
         type="button"
         onClick={() => {
@@ -235,10 +221,10 @@ export function OverviewView({
           <div className="flex items-center gap-1.5 min-w-0">
             <CardIcon size={14} style={{ color: 'var(--accent)' }} className="shrink-0" />
             <span
-              className="text-[12px] font-semibold truncate"
+              className="text-[12px] font-semibold leading-tight"
               style={{ color: 'var(--text-secondary)' }}
             >
-              Tarjetas · Próximo pago al corte
+              Tarjetas · Pago al corte
             </span>
           </div>
           {dueBadge && (

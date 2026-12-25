@@ -6,14 +6,20 @@ import {
   CreditCard as CardIcon,
   Eye,
   EyeOff,
+  FastForward,
   FileSpreadsheet,
   FileText,
+  History,
+  Info,
   Layers,
   MoreHorizontal,
   Pencil,
+  PieChart,
   Plus,
+  Receipt,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { ActionSheetDialog } from '../components/ActionSheetDialog';
@@ -26,32 +32,31 @@ import { CategoryIcon } from '../components/CategoryIcon';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Money } from '../components/Money';
 import { WalletCardFace } from '../components/WalletCardFace';
+import type { CycleMsiAdvanceTarget } from '../store/useFinanceStore';
 import type {
-  BudgetItem,
-  CardStatement,
   CardStatementMode,
+  CardStatementSnapshot,
   CardStatementStatus,
   CreditCard,
   CustomCategoryItem,
-  Subscription,
   Transaction,
 } from '../types/finance';
 import {
-  computeAllCardBanking,
+  computeOptionalBureauAdvice,
   formatCycleDateShort,
   formatCycleDateWithYear,
+  type ActiveCardMsiPlan,
+  type CardBankingSummary,
   type CardBillingCycleSummary,
   type CycleLinkedService,
 } from '../utils/cardBilling';
+import { formatMonthLabel, formatShortDate } from '../utils/format';
 
 interface CardsViewProps {
   cards: CreditCard[];
-  transactions: Transaction[];
-  subscriptions: Subscription[];
-  budgetItems: BudgetItem[];
-  cardStatements: CardStatement[];
+  banking: CardBankingSummary[];
+  monthlyAvailableIncome: number;
   customCategories?: CustomCategoryItem[];
-  usdToMxnRate: number;
   privacyMode: boolean;
   focusedCardId?: string | null;
   onClearFocusedCard?: () => void;
@@ -68,6 +73,8 @@ interface CardsViewProps {
     status: CardStatementStatus;
     paidAmount?: number;
     note?: string;
+    snapshot?: Omit<CardStatementSnapshot, 'msiIdsAdvanced'>;
+    msiPlansInCycle?: CycleMsiAdvanceTarget[];
   }) => void;
   onRecordCardPayment: (params: {
     cardId: string;
@@ -77,6 +84,8 @@ interface CardsViewProps {
     effectiveCycleAmount: number;
     paymentAmount: number;
     markFullyPaid: boolean;
+    snapshot?: Omit<CardStatementSnapshot, 'msiIdsAdvanced'>;
+    msiPlansInCycle?: CycleMsiAdvanceTarget[];
   }) => void;
   onMarkCycleStatus: (params: {
     cardId: string;
@@ -85,9 +94,15 @@ interface CardsViewProps {
     dueDate: string;
     effectiveCycleAmount: number;
     status: CardStatementStatus;
+    snapshot?: Omit<CardStatementSnapshot, 'msiIdsAdvanced'>;
+    msiPlansInCycle?: CycleMsiAdvanceTarget[];
   }) => void;
   onDeleteCardStatement: (cardId: string, cycleKey: string) => void;
   onEditTransaction: (tx: Transaction) => void;
+  onOpenNewMsi: (cardId: string) => void;
+  onDeferToMsi: (tx: Transaction) => void;
+  onAdvanceMsi: (plan: ActiveCardMsiPlan) => void;
+  onLiquidateMsi: (tx: Transaction) => void;
   onEditSubscription: (subscriptionId: string) => void;
   onEditFixedBudget: (budgetId: string) => void;
   onOpenImport: () => void;
@@ -108,19 +123,16 @@ function getLinkedServiceStatusPill(svc: CycleLinkedService) {
     return { label, bg: 'var(--warning-soft)', color: 'var(--warning)' };
   }
   if (svc.cycleStatus === 'charged') {
-    return { label: 'Cobrado este ciclo', bg: 'var(--positive-soft)', color: 'var(--positive)' };
+    return { label: 'Cobrado', bg: 'var(--positive-soft)', color: 'var(--positive)' };
   }
   return { label: 'Por cobrar', bg: 'var(--bg-grouped)', color: 'var(--text-secondary)' };
 }
 
 export function CardsView({
   cards,
-  transactions,
-  subscriptions,
-  budgetItems,
-  cardStatements,
+  banking,
+  monthlyAvailableIncome,
   customCategories = [],
-  usdToMxnRate,
   privacyMode,
   focusedCardId,
   onClearFocusedCard,
@@ -132,6 +144,10 @@ export function CardsView({
   onMarkCycleStatus,
   onDeleteCardStatement,
   onEditTransaction,
+  onOpenNewMsi,
+  onDeferToMsi,
+  onAdvanceMsi,
+  onLiquidateMsi,
   onEditSubscription,
   onEditFixedBudget,
   onOpenImport,
@@ -140,8 +156,19 @@ export function CardsView({
   const [formOpen, setFormOpen] = useState(false);
   const [editingCard, setEditingCard] = useState<CreditCard | null>(null);
   const [deletingCard, setDeletingCard] = useState<CreditCard | null>(null);
+  const [liquidatingMsi, setLiquidatingMsi] = useState<ActiveCardMsiPlan | null>(null);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(() => cards[0]?.id ?? null);
-  const [servicesExpanded, setServicesExpanded] = useState(false);
+
+  // 4 independent accordions — ALL CLOSED BY DEFAULT
+  const [openBreakdown, setOpenBreakdown] = useState(false);
+  const [openMsi, setOpenMsi] = useState(false);
+  const [openMovements, setOpenMovements] = useState(false);
+  const [openHistory, setOpenHistory] = useState(false);
+
+  // Nested sub-states inside accordions
+  const [showSettledMsi, setShowSettledMsi] = useState(false);
+  const [expandedHistoryYears, setExpandedHistoryYears] = useState<Record<string, boolean>>({});
+  const [dismissedAdviceCardIds, setDismissedAdviceCardIds] = useState<Set<string>>(new Set());
 
   // iOS Action Sheet & Banking Modals
   const [cardMenuOpen, setCardMenuOpen] = useState(false);
@@ -165,18 +192,21 @@ export function CardsView({
     }
   }, [focusedCardId, cards, onClearFocusedCard]);
 
-  const banking = useMemo(
-    () =>
-      computeAllCardBanking(
-        cards,
-        transactions,
-        cardStatements,
-        subscriptions,
-        budgetItems,
-        usdToMxnRate
-      ),
-    [cards, transactions, cardStatements, subscriptions, budgetItems, usdToMxnRate]
-  );
+  const resetAccordions = () => {
+    setOpenBreakdown(false);
+    setOpenMsi(false);
+    setOpenMovements(false);
+    setOpenHistory(false);
+    setShowSettledMsi(false);
+    setExpandedHistoryYears({});
+  };
+
+  const handleSelectCard = (cardId: string) => {
+    if (cardId !== selectedCardId) {
+      setSelectedCardId(cardId);
+      resetAccordions();
+    }
+  };
 
   const bestCard = banking.find((b) => b.isBestCardToday) ?? null;
   const selectedBanking = banking.find((b) => b.card.id === selectedCardId) ?? banking[0] ?? null;
@@ -191,8 +221,23 @@ export function CardsView({
     return selectedBanking.history.find((h) => h.cycleKey === detailCycleKey) ?? null;
   }, [selectedBanking, detailCycleKey]);
 
-  const selectedCardMsi = selectedBanking?.openCycle.msiInstallments ?? [];
-  const selectedCardMonthlyMsi = selectedBanking?.openCycleMsiDue ?? 0;
+  const historyByYear = useMemo(() => {
+    if (!selectedBanking) return [];
+    const groups: { year: string; cycles: CardBillingCycleSummary[] }[] = [];
+    for (const cycle of selectedBanking.history) {
+      const year = cycle.cycleKey.slice(0, 4);
+      const existing = groups.find((g) => g.year === year);
+      if (existing) existing.cycles.push(cycle);
+      else groups.push({ year, cycles: [cycle] });
+    }
+    return groups;
+  }, [selectedBanking]);
+
+  const bureauAdvice = useMemo(() => {
+    if (!selectedBanking) return null;
+    if (dismissedAdviceCardIds.has(selectedBanking.card.id)) return null;
+    return computeOptionalBureauAdvice(selectedBanking, monthlyAvailableIncome);
+  }, [selectedBanking, monthlyAvailableIncome, dismissedAdviceCardIds]);
 
   const openNewCard = () => {
     setEditingCard(null);
@@ -226,7 +271,7 @@ export function CardsView({
       return { label: 'Pagado', bg: 'var(--positive-soft)', color: 'var(--positive)' };
     }
     if (cycle.status === 'empty') {
-      return { label: 'Sin saldo al corte', bg: 'var(--bg-grouped)', color: 'var(--text-secondary)' };
+      return { label: 'Sin saldo', bg: 'var(--bg-grouped)', color: 'var(--text-secondary)' };
     }
     if (cycle.daysUntilDue < 0) {
       return { label: 'Vencido', bg: 'var(--danger-soft)', color: 'var(--danger)' };
@@ -255,83 +300,65 @@ export function CardsView({
   };
 
   return (
-    <div className="space-y-4 tab-enter">
-      {/* Compact Best Card Highlight */}
+    <div className="space-y-3.5 tab-enter">
+      {/* Compact 1-line "Mejor hoy" pill */}
       {bestCard && cards.length > 1 && (
         <button
           type="button"
-          onClick={() => setSelectedCardId(bestCard.card.id)}
-          className="w-full rounded-[18px] px-3.5 py-3 flex items-center gap-3 text-left transition-transform active:scale-[0.99] cursor-pointer"
+          onClick={() => handleSelectCard(bestCard.card.id)}
+          className="w-full rounded-full px-3.5 py-2 flex items-center justify-between gap-2 text-left transition-transform active:scale-[0.99] cursor-pointer"
           style={{
             backgroundColor: 'var(--positive-soft)',
-            border: '1px solid rgba(48, 209, 88, 0.24)',
+            border: '1px solid rgba(48, 209, 88, 0.22)',
           }}
         >
-          <span
-            className="h-8 w-8 rounded-[10px] flex items-center justify-center shrink-0"
-            style={{ backgroundColor: 'var(--positive)', color: '#05220D' }}
-          >
-            <Sparkles size={16} strokeWidth={2.3} />
-          </span>
-          <div className="min-w-0 flex-1">
-            <p className="text-[12.5px] font-semibold truncate">
-              Mejor hoy: <span>{bestCard.card.name}</span>
-            </p>
-            <p className="text-[11.5px] truncate" style={{ color: 'var(--text-secondary)' }}>
-              {bestCard.financingDaysIfBoughtToday} días sin intereses antes de pagar
+          <div className="flex items-center gap-2 min-w-0">
+            <Sparkles size={13} strokeWidth={2.3} style={{ color: 'var(--positive)' }} className="shrink-0" />
+            <p className="text-[12px] font-medium truncate">
+              <span className="font-semibold" style={{ color: 'var(--positive)' }}>
+                Mejor hoy:
+              </span>{' '}
+              <span className="font-semibold">{bestCard.card.name}</span>
+              <span style={{ color: 'var(--text-secondary)' }}>
+                {' '}
+                · {bestCard.financingDaysIfBoughtToday}d sin intereses
+              </span>
             </p>
           </div>
-          <ChevronRight size={16} style={{ color: 'var(--positive)' }} className="shrink-0" />
+          <ChevronRight size={14} style={{ color: 'var(--positive)' }} className="shrink-0" />
         </button>
       )}
 
-      {/* Minimalist Wallet Header */}
+      {/* Minimalist Apple Wallet Header — Single "+ Nueva" Action */}
       <div className="flex items-center justify-between gap-2 px-0.5">
         <div className="min-w-0">
           <h2 className="text-[16px] font-semibold tracking-[-0.01em]">Apple Wallet</h2>
-          <p className="text-[12px] truncate" style={{ color: 'var(--text-secondary)' }}>
-            {cards.length === 0
-              ? 'Agrega tus tarjetas de crédito'
-              : 'Toca una tarjeta para ver cortes e historial'}
+          <p className="text-[12px] leading-snug" style={{ color: 'var(--text-secondary)' }}>
+            {cards.length === 0 ? 'Agrega tus tarjetas de crédito' : 'Toca una tarjeta para ver su detalle'}
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={onOpenImport}
-            aria-label="Importar tarjetas desde hoja o CSV"
-            className="h-9 w-9 rounded-full inline-flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              color: 'var(--text-secondary)',
-              border: '1px solid var(--border-hairline)',
-            }}
-          >
-            <FileSpreadsheet size={16} />
-          </button>
-          <button
-            type="button"
-            onClick={openNewCard}
-            className="h-9 px-3.5 rounded-full inline-flex items-center gap-1 text-[13px] font-semibold transition-transform active:scale-95 cursor-pointer"
-            style={{
-              backgroundColor: 'var(--btn-primary-bg)',
-              color: 'var(--btn-primary-fg)',
-            }}
-          >
-            <Plus size={15} strokeWidth={2.5} />
-            Agregar
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={openNewCard}
+          className="h-9 px-3.5 rounded-full inline-flex items-center gap-1 text-[13px] font-semibold shrink-0 transition-transform active:scale-95 cursor-pointer"
+          style={{
+            backgroundColor: 'var(--btn-primary-bg)',
+            color: 'var(--btn-primary-fg)',
+          }}
+        >
+          <Plus size={15} strokeWidth={2.5} />
+          Nueva
+        </button>
       </div>
 
-      {/* Wallet Deck + Selected Card Banking Detail */}
+      {/* Wallet Deck + Minimalist Card Summary + 4 Collapsible Accordions */}
       {banking.length === 0 ? (
         <div className="surface-card rounded-[24px] p-8 text-center">
           <CardIcon size={32} className="mx-auto mb-2.5" style={{ color: 'var(--text-tertiary)' }} />
           <p className="text-[15px] font-semibold">Tu Wallet está vacía</p>
           <p className="text-[13px] mt-1" style={{ color: 'var(--text-secondary)' }}>
-            Agrega tus tarjetas para calcular fechas de corte, estados de cuenta y deuda real.
+            Agrega tus tarjetas para calcular fechas de corte, MSI y disponibilidad real.
           </p>
           <button type="button" onClick={openNewCard} className="btn-primary mt-4 w-full">
             <Plus size={16} strokeWidth={2.5} />
@@ -339,7 +366,7 @@ export function CardsView({
           </button>
         </div>
       ) : (
-        <div className="space-y-3.5">
+        <div className="space-y-3">
           {/* Interactive Stacked Wallet Deck */}
           <div className="relative" role="tablist" aria-label="Tarjetas en Wallet">
             {banking.map((item, idx) => {
@@ -358,10 +385,7 @@ export function CardsView({
                     type="button"
                     role="tab"
                     aria-selected={isSelected}
-                    onClick={() => {
-                      setSelectedCardId(item.card.id);
-                      setServicesExpanded(false);
-                    }}
+                    onClick={() => handleSelectCard(item.card.id)}
                     className={`w-full text-left rounded-[22px] transition-transform duration-300 cursor-pointer ${
                       isSelected ? 'scale-[1.005] my-2' : 'hover:-translate-y-1 active:scale-[0.99]'
                     }`}
@@ -378,15 +402,16 @@ export function CardsView({
             })}
           </div>
 
-          {/* Selected Card Real Banking Panel */}
+          {/* Selected Card Minimalist Summary + 4 Accordions */}
           {selectedBanking && (() => {
-            const { card, lastClosedCycle, openCycle } = selectedBanking;
+            const { card, lastClosedCycle, openCycle, activeMsiPlans, settledMsiPlans, msiProjection6m } =
+              selectedBanking;
             const lastBadge = getLastClosedStatusBadge(lastClosedCycle);
             const dueCountdown =
               lastClosedCycle.status !== 'pending'
                 ? null
                 : lastClosedCycle.daysUntilDue < 0
-                  ? `Venció hace ${Math.abs(lastClosedCycle.daysUntilDue)} días`
+                  ? `Venció hace ${Math.abs(lastClosedCycle.daysUntilDue)}d`
                   : lastClosedCycle.daysUntilDue === 0
                     ? 'Vence hoy'
                     : lastClosedCycle.daysUntilDue === 1
@@ -405,14 +430,28 @@ export function CardsView({
                   ? 'var(--warning)'
                   : 'var(--accent)';
 
+            const hasPendingClosed =
+              lastClosedCycle.status === 'pending' && lastClosedCycle.remainingToPay > 0;
             const linkedServices = openCycle.linkedServices;
-            const linkedServicesTotal = openCycle.linkedServicesTotal;
-            const absLastDelta = Math.abs(lastClosedCycle.statementDelta);
+            const maxProjectionAmount = Math.max(
+              1,
+              ...msiProjection6m.map((m) => m.amount)
+            );
+            const hasAnyProjection = msiProjection6m.some((m) => m.amount > 0);
+            const monthlyActiveMsiSum = activeMsiPlans.reduce(
+              (sum, p) => sum + (p.isCurrentCyclePaid ? 0 : p.currentCycleInstallmentAmount),
+              0
+            );
+            const displayMsiHeaderMonthly =
+              monthlyActiveMsiSum > 0
+                ? monthlyActiveMsiSum
+                : activeMsiPlans.reduce((sum, p) => sum + p.nextInstallmentAmount, 0);
 
             return (
-              <>
-                <article className="surface-card rounded-[24px] p-4.5 space-y-4 tab-enter">
-                  {/* Card Header with Single Clean ••• Action Sheet Trigger */}
+              <div className="space-y-2.5 tab-enter">
+                {/* MINIMALIST CARD SUMMARY */}
+                <article className="surface-card rounded-[24px] p-4.5 space-y-4">
+                  {/* Top Row: Name + Dates + ••• Action Sheet */}
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <h3 className="text-[17px] font-bold tracking-[-0.015em] truncate">
@@ -436,31 +475,15 @@ export function CardsView({
                     </button>
                   </div>
 
-                  {/* METRIC 1: Pago para no generar intereses (Último corte cerrado) */}
-                  <div
-                    className="rounded-[18px] p-4 space-y-3"
-                    style={{
-                      backgroundColor: 'var(--bg-card-subtle)',
-                      border: '1px solid var(--border-hairline)',
-                    }}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <span
-                          className="text-[11px] font-semibold uppercase tracking-[0.04em] block"
-                          style={{ color: 'var(--text-secondary)' }}
-                        >
-                          Pago para no generar intereses
-                        </span>
-                        <span
-                          className="text-[11.5px] mt-0.5 block truncate"
-                          style={{ color: 'var(--text-tertiary)' }}
-                        >
-                          Corte {formatCycleDateShort(lastClosedCycle.dates.cutoffDate)} (
-                          {formatCycleDateShort(lastClosedCycle.dates.startDate)} –{' '}
-                          {formatCycleDateShort(lastClosedCycle.dates.cutoffDate)})
-                        </span>
-                      </div>
+                  {/* Pago para no generar intereses */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="text-[11.5px] font-semibold uppercase tracking-[0.04em]"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        Pago para no generar intereses
+                      </span>
                       <span
                         className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full whitespace-nowrap shrink-0"
                         style={{ backgroundColor: lastBadge.bg, color: lastBadge.color }}
@@ -469,556 +492,888 @@ export function CardsView({
                       </span>
                     </div>
 
-                    <div className="flex items-end justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-[28px] font-bold tracking-[-0.03em] leading-none tabular-nums">
-                          <Money amount={displayClosedAmount} privacyMode={privacyMode} />
-                        </p>
-                        <p
-                          className="text-[12px] mt-1.5 truncate"
-                          style={{ color: 'var(--text-secondary)' }}
-                        >
-                          Límite:{' '}
-                          <strong style={{ color: 'var(--text-primary)' }}>
-                            {formatCycleDateShort(lastClosedCycle.dates.dueDate)}
-                          </strong>
-                          {dueCountdown ? ` · ${dueCountdown}` : ''}
-                        </p>
-                        {lastClosedCycle.status === 'pending' && lastClosedCycle.paidAmount > 0 && (
-                          <p className="text-[11.5px] mt-0.5" style={{ color: 'var(--positive)' }}>
-                            Abonado{' '}
-                            <Money amount={lastClosedCycle.paidAmount} privacyMode={privacyMode} />{' '}
-                            de{' '}
-                            <Money amount={lastClosedCycle.cycleAmount} privacyMode={privacyMode} />
-                          </p>
-                        )}
-                      </div>
+                    <p className="text-[30px] font-bold tracking-[-0.032em] leading-none pt-1 tabular-nums">
+                      <Money amount={displayClosedAmount} privacyMode={privacyMode} />
+                    </p>
 
-                      {lastClosedCycle.status === 'pending' &&
-                        lastClosedCycle.remainingToPay > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => openPaymentForCycle(lastClosedCycle)}
-                            className="h-9 px-3.5 rounded-full text-[12.5px] font-semibold shrink-0 transition-transform active:scale-95 cursor-pointer"
-                            style={{
-                              backgroundColor: 'var(--accent)',
-                              color: '#FFFFFF',
-                            }}
-                          >
-                            Registrar pago
-                          </button>
-                        )}
-                    </div>
+                    <p className="text-[12px] pt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                      Límite{' '}
+                      <strong style={{ color: 'var(--text-primary)' }}>
+                        {formatCycleDateShort(lastClosedCycle.dates.dueDate)}
+                      </strong>
+                      {dueCountdown ? ` · ${dueCountdown}` : ''}
+                      {lastClosedCycle.statement ? ' · Estado oficial' : ' · Cálculo Money'}
+                    </p>
 
-                    {/* Independent Comparison Line (when a manual bank statement exists) */}
-                    {lastClosedCycle.statement && (
-                      <div
-                        className="pt-2.5 space-y-0.5 text-[11.5px] leading-snug"
-                        style={{
-                          borderTop: '1px solid var(--border-hairline)',
-                          color: 'var(--text-secondary)',
-                        }}
-                      >
-                        <p>
-                          Estado de cuenta:{' '}
-                          <Money
-                            amount={lastClosedCycle.cycleAmount}
-                            privacyMode={privacyMode}
-                            className="font-semibold text-[var(--text-primary)]"
-                          />
-                          {' · '}
-                          Rastreado por Money:{' '}
-                          <Money
-                            amount={lastClosedCycle.trackedTotal}
-                            privacyMode={privacyMode}
-                            className="font-semibold text-[var(--text-primary)]"
-                          />
-                          {lastClosedCycle.linkedSubscriptionsTotal > 0 && (
-                            <>
-                              {' '}
-                              (incluye{' '}
-                              <Money
-                                amount={lastClosedCycle.linkedSubscriptionsTotal}
-                                privacyMode={privacyMode}
-                                className="font-semibold"
-                              />{' '}
-                              en suscripciones)
-                            </>
-                          )}
-                        </p>
-                        {absLastDelta >= 0.5 && (
-                          <p
-                            style={{
-                              color:
-                                lastClosedCycle.statementDelta > 0
-                                  ? 'var(--warning)'
-                                  : 'var(--text-tertiary)',
-                            }}
-                          >
-                            {lastClosedCycle.statementDelta > 0 ? (
-                              <>
-                                +<Money amount={absLastDelta} privacyMode={privacyMode} /> en cargos
-                                no reflejados o recientes
-                              </>
-                            ) : (
-                              <>
-                                <Money amount={absLastDelta} privacyMode={privacyMode} /> sin
-                                desglosar en Money
-                              </>
-                            )}
-                          </p>
-                        )}
-                      </div>
+                    {lastClosedCycle.status === 'pending' && lastClosedCycle.paidAmount > 0 && (
+                      <p className="text-[11.5px]" style={{ color: 'var(--positive)' }}>
+                        Abonado <Money amount={lastClosedCycle.paidAmount} privacyMode={privacyMode} />{' '}
+                        de <Money amount={lastClosedCycle.cycleAmount} privacyMode={privacyMode} />
+                      </p>
                     )}
-
-                    {/* Clean Direct Action: + Estado de cuenta */}
-                    <div
-                      className="pt-2.5 flex items-center justify-between gap-2"
-                      style={{ borderTop: '1px solid var(--border-hairline)' }}
-                    >
-                      <span
-                        className="text-[11.5px] truncate"
-                        style={{ color: 'var(--text-tertiary)' }}
-                      >
-                        {lastClosedCycle.statement
-                          ? lastClosedCycle.statement.mode === 'override'
-                            ? 'Saldo oficial del banco'
-                            : 'Estado manual sumado'
-                          : 'Calculado por Money (gastos + servicios)'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => openStatementForCycle(lastClosedCycle.cycleKey)}
-                        className="inline-flex items-center gap-1 text-[12.5px] font-semibold shrink-0 cursor-pointer active:opacity-70"
-                        style={{ color: 'var(--accent)' }}
-                      >
-                        <Plus size={14} strokeWidth={2.5} />
-                        Estado de cuenta
-                      </button>
-                    </div>
                   </div>
 
-                  {/* METRIC 2: Saldo acumulado total (Deuda actual) + Credit Line Bar */}
-                  <div className="space-y-3 pt-0.5">
+                  {/* Disponible real + Límite + Barra limpia */}
+                  <div
+                    className="pt-3.5 space-y-2"
+                    style={{ borderTop: '1px solid var(--border-hairline)' }}
+                  >
                     <div className="flex items-baseline justify-between gap-2">
                       <div className="min-w-0">
-                        <span
-                          className="text-[11px] font-semibold uppercase tracking-[0.04em] block"
-                          style={{ color: 'var(--text-secondary)' }}
-                        >
-                          Saldo acumulado total
-                        </span>
-                        <p className="text-[22px] font-bold tracking-[-0.025em] mt-0.5 tabular-nums">
-                          <Money
-                            amount={selectedBanking.totalAccumulatedDebt}
-                            privacyMode={privacyMode}
-                          />
-                        </p>
-                      </div>
-                      <div className="text-right shrink-0">
-                        <span
-                          className="text-[11px] block"
-                          style={{ color: 'var(--text-secondary)' }}
-                        >
+                        <span className="text-[11.5px] block" style={{ color: 'var(--text-secondary)' }}>
                           Disponible real
                         </span>
                         <Money
                           amount={selectedBanking.availableCredit}
                           privacyMode={privacyMode}
-                          className="text-[14.5px] font-bold tabular-nums text-[var(--positive)]"
+                          className="text-[17px] font-bold tabular-nums text-[var(--positive)]"
+                        />
+                      </div>
+                      <div className="text-right shrink-0">
+                        <span className="text-[11.5px] block" style={{ color: 'var(--text-secondary)' }}>
+                          Límite de crédito
+                        </span>
+                        <Money
+                          amount={card.limit}
+                          privacyMode={privacyMode}
+                          className="text-[14px] font-semibold tabular-nums"
                         />
                       </div>
                     </div>
 
-                    {/* Credit Line Utilization Bar */}
-                    <div>
+                    <div
+                      className="h-2 w-full rounded-full overflow-hidden"
+                      style={{ backgroundColor: 'var(--bg-grouped)' }}
+                      role="progressbar"
+                      aria-valuenow={Math.round(selectedBanking.utilizationPercent)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label={`Uso de línea de crédito de ${card.name}`}
+                    >
                       <div
-                        className="h-2 w-full rounded-full overflow-hidden"
-                        style={{ backgroundColor: 'var(--bg-grouped)' }}
-                        role="progressbar"
-                        aria-valuenow={Math.round(selectedBanking.utilizationPercent)}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-label={`Uso de línea de crédito de ${card.name}`}
+                        className="h-full rounded-full transition-all duration-500"
+                        style={{
+                          width: `${Math.min(100, selectedBanking.utilizationPercent)}%`,
+                          backgroundColor: utilColor,
+                        }}
+                      />
+                    </div>
+
+                    <div
+                      className="flex items-center justify-between gap-2 text-[11px] tabular-nums"
+                      style={{ color: 'var(--text-tertiary)' }}
+                    >
+                      <span>{Math.round(selectedBanking.utilizationPercent)}% utilizado</span>
+                      <span>
+                        Próx. corte {formatCycleDateShort(openCycle.dates.cutoffDate)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Primary Direct Action Button */}
+                  <div className="pt-0.5">
+                    {hasPendingClosed ? (
+                      <button
+                        type="button"
+                        onClick={() => openPaymentForCycle(lastClosedCycle)}
+                        className="btn-primary w-full text-[14px]"
                       >
-                        <div
-                          className="h-full rounded-full transition-all duration-500"
-                          style={{
-                            width: `${Math.min(100, selectedBanking.utilizationPercent)}%`,
-                            backgroundColor: utilColor,
-                          }}
-                        />
-                      </div>
-                      <div
-                        className="flex items-center justify-between gap-2 mt-1.5 text-[11px] tabular-nums"
+                        <CheckCircle2 size={16} />
+                        Marcar corte como pagado
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => openStatementForCycle(lastClosedCycle.cycleKey)}
+                        className="btn-secondary w-full text-[13.5px]"
+                      >
+                        <FileText size={15} style={{ color: 'var(--accent)' }} />
+                        {lastClosedCycle.statement
+                          ? 'Editar estado de cuenta'
+                          : 'Cargar estado de cuenta'}
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Strictly Income-Conditioned Optional Bureau Tip (neutral, dismissible, never alarmist) */}
+                  {bureauAdvice && (
+                    <div
+                      className="rounded-[14px] px-3 py-2.5 flex items-start gap-2.5 text-[11.5px] leading-snug"
+                      style={{
+                        backgroundColor: 'var(--bg-card-subtle)',
+                        border: '1px solid var(--border-hairline)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      <Info
+                        size={14}
+                        className="shrink-0 mt-0.5"
+                        style={{ color: 'var(--accent)' }}
+                      />
+                      <p className="flex-1 min-w-0">
+                        <strong style={{ color: 'var(--text-primary)' }}>Consejo opcional:</strong>{' '}
+                        si deseas optimizar tu uso antes del corte, tienes margen este mes para
+                        adelantar{' '}
+                        <Money
+                          amount={bureauAdvice.suggestedPrepay}
+                          privacyMode={privacyMode}
+                          className="font-semibold text-[var(--text-primary)]"
+                        />{' '}
+                        y bajar esta tarjeta al {bureauAdvice.targetUtilizationPct}%.
+                      </p>
+                      <button
+                        type="button"
+                        aria-label="Descartar consejo"
+                        onClick={() =>
+                          setDismissedAdviceCardIds((prev) => {
+                            const next = new Set(prev);
+                            next.add(card.id);
+                            return next;
+                          })
+                        }
+                        className="h-6 w-6 rounded-full flex items-center justify-center shrink-0 cursor-pointer active:opacity-60"
                         style={{ color: 'var(--text-tertiary)' }}
                       >
-                        <span>
-                          {Math.round(selectedBanking.utilizationPercent)}% utilizado · Corte{' '}
-                          {formatCycleDateShort(openCycle.dates.cutoffDate)}
-                        </span>
-                        <span>
-                          Límite <Money amount={card.limit} privacyMode={privacyMode} />
-                        </span>
-                      </div>
+                        <X size={13} />
+                      </button>
                     </div>
-
-                    {/* Clean 4-Column Breakdown: Gastos · Suscripciones/Fijos · MSI · Disponible */}
-                    <div
-                      className="grid grid-cols-4 gap-1.5 pt-3 text-[10.5px]"
-                      style={{ borderTop: '1px solid var(--border-hairline)' }}
-                    >
-                      <div className="min-w-0">
-                        <span style={{ color: 'var(--text-tertiary)' }} className="block truncate">
-                          Gastos
-                        </span>
-                        <Money
-                          amount={selectedBanking.expensesBreakdown}
-                          privacyMode={privacyMode}
-                          className="font-semibold text-[11.5px] mt-0.5 block truncate"
-                        />
-                      </div>
-                      <div className="min-w-0">
-                        <span style={{ color: 'var(--text-tertiary)' }} className="block truncate">
-                          Susc./Fijos
-                        </span>
-                        <Money
-                          amount={selectedBanking.servicesBreakdown}
-                          privacyMode={privacyMode}
-                          className="font-semibold text-[11.5px] mt-0.5 block truncate"
-                        />
-                      </div>
-                      <div className="min-w-0">
-                        <span style={{ color: 'var(--text-tertiary)' }} className="block truncate">
-                          MSI
-                        </span>
-                        <Money
-                          amount={selectedBanking.remainingMsiBalance}
-                          privacyMode={privacyMode}
-                          className="font-semibold text-[11.5px] mt-0.5 block truncate"
-                        />
-                      </div>
-                      <div className="min-w-0 text-right">
-                        <span style={{ color: 'var(--text-tertiary)' }} className="block truncate">
-                          Disponible
-                        </span>
-                        <Money
-                          amount={selectedBanking.availableCredit}
-                          privacyMode={privacyMode}
-                          className="font-semibold text-[11.5px] mt-0.5 block truncate text-[var(--positive)]"
-                        />
-                      </div>
-                    </div>
-                  </div>
+                  )}
                 </article>
 
-                {/* Minimalist Expandable Linked Services Row (only when card has linked services) */}
-                {linkedServices.length > 0 && (
-                  <section className="surface-card rounded-[20px] overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => setServicesExpanded((v) => !v)}
-                      aria-expanded={servicesExpanded}
-                      className="w-full px-4 py-3.5 flex items-center justify-between gap-2.5 text-left transition-opacity active:opacity-75 cursor-pointer"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[13.5px] font-semibold truncate">
-                          Servicios vinculados ({linkedServices.length}) ·{' '}
+                {/* ACCORDION 1: Desglose del periodo (closed by default) */}
+                <section className="surface-card rounded-[20px] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setOpenBreakdown((v) => !v)}
+                    aria-expanded={openBreakdown}
+                    className="w-full px-4 py-3.5 flex items-center justify-between gap-2.5 text-left active:opacity-75 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <span
+                        className="h-8 w-8 rounded-[10px] flex items-center justify-center shrink-0"
+                        style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+                      >
+                        <PieChart size={15} />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-[14px] font-semibold truncate">Desglose del periodo</p>
+                        <p className="text-[11.5px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                          Acumulado total:{' '}
                           <Money
-                            amount={linkedServicesTotal}
+                            amount={selectedBanking.totalAccumulatedDebt}
                             privacyMode={privacyMode}
-                            className="font-bold tabular-nums"
+                            className="font-semibold text-[var(--text-primary)]"
                           />
-                          <span
-                            className="text-[11.5px] font-normal"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            /mes
-                          </span>
                         </p>
                       </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        {/* Compact overlapping brand icons preview */}
-                        <div className="flex items-center -space-x-1.5">
-                          {linkedServices.slice(0, 4).map((svc) => (
-                            <span
-                              key={svc.id}
-                              className="inline-flex rounded-[7px] ring-2 ring-[var(--bg-surface)]"
-                            >
-                              {svc.subscription ? (
-                                <BrandLogo
-                                  name={svc.subscription.name}
-                                  brandColor={svc.subscription.color}
-                                  logoSlug={svc.subscription.logoSlug}
-                                  customLogoUrl={svc.subscription.customLogoUrl}
-                                  badgeText={svc.subscription.badgeText}
-                                  size="xs"
-                                />
-                              ) : (
-                                <CategoryIcon
-                                  category={svc.name}
-                                  size="sm"
-                                  customCategories={customCategories}
-                                  overrideColor={svc.budgetItem?.color}
-                                  overrideIcon={svc.budgetItem?.icon}
-                                />
-                              )}
-                            </span>
-                          ))}
-                        </div>
-
-                        <ChevronDown
-                          size={16}
-                          style={{ color: 'var(--text-tertiary)' }}
-                          className={`transition-transform duration-200 ${servicesExpanded ? 'rotate-180' : ''}`}
-                        />
-                      </div>
-                    </button>
-
-                    {servicesExpanded && (
-                      <ul
-                        className="hairline-list"
-                        style={{ borderTop: '1px solid var(--border-hairline)' }}
-                      >
-                        {linkedServices.map((svc) => {
-                          const pill = getLinkedServiceStatusPill(svc);
-                          return (
-                            <li key={svc.id}>
-                              <button
-                                type="button"
-                                onClick={() => handleSelectLinkedService(svc)}
-                                className="w-full px-4 py-3 flex items-center gap-3 text-left transition-opacity active:opacity-70 cursor-pointer"
-                              >
-                                {svc.subscription ? (
-                                  <BrandLogo
-                                    name={svc.subscription.name}
-                                    brandColor={svc.subscription.color}
-                                    logoSlug={svc.subscription.logoSlug}
-                                    customLogoUrl={svc.subscription.customLogoUrl}
-                                    badgeText={svc.subscription.badgeText}
-                                    size="sm"
-                                  />
-                                ) : (
-                                  <CategoryIcon
-                                    category={svc.name}
-                                    size="sm"
-                                    customCategories={customCategories}
-                                    overrideColor={svc.budgetItem?.color}
-                                    overrideIcon={svc.budgetItem?.icon}
-                                  />
-                                )}
-
-                                <div className="min-w-0 flex-1">
-                                  <p className="text-[13.5px] font-semibold truncate">{svc.name}</p>
-                                  <p
-                                    className="text-[11.5px] mt-0.5 truncate"
-                                    style={{ color: 'var(--text-secondary)' }}
-                                  >
-                                    {svc.kind === 'fixed' ? 'Gasto fijo · ' : ''}
-                                    Día {svc.billingDay} · {formatCycleDateShort(svc.chargeDate)}
-                                  </p>
-                                </div>
-
-                                <div className="text-right shrink-0">
-                                  <Money
-                                    amount={svc.amountMxn}
-                                    privacyMode={privacyMode}
-                                    className="text-[13.5px] font-semibold tabular-nums block"
-                                  />
-                                  <span
-                                    className="inline-block mt-0.5 text-[10px] font-semibold px-2 py-0.5 rounded-full whitespace-nowrap"
-                                    style={{ backgroundColor: pill.bg, color: pill.color }}
-                                  >
-                                    {pill.label}
-                                  </span>
-                                </div>
-                              </button>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </section>
-                )}
-
-                {/* Active MSI Section (collapses to 1 subtle line when 0 active plans) */}
-                {selectedCardMsi.length === 0 ? (
-                  <div className="surface-card rounded-[16px] px-4 py-3 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Layers size={15} style={{ color: 'var(--text-tertiary)' }} />
-                      <span className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                        Meses sin intereses
-                      </span>
                     </div>
-                    <span className="text-[12px]" style={{ color: 'var(--text-tertiary)' }}>
-                      0 planes activos
-                    </span>
-                  </div>
-                ) : (
-                  <section className="surface-card rounded-[22px] p-4.5 space-y-3">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <Layers size={15} style={{ color: 'var(--accent)' }} />
-                        <h3 className="text-[15px] font-semibold tracking-[-0.01em] truncate">
-                          Meses sin intereses ({selectedCardMsi.length})
-                        </h3>
-                      </div>
-                      <span
-                        className="text-[13px] font-bold tabular-nums shrink-0"
-                        style={{ color: 'var(--accent)' }}
-                      >
-                        <Money amount={selectedCardMonthlyMsi} privacyMode={privacyMode} />
-                        <span className="text-[11px] font-normal">/mes</span>
-                      </span>
-                    </div>
+                    <ChevronDown
+                      size={16}
+                      style={{ color: 'var(--text-tertiary)' }}
+                      className={`shrink-0 transition-transform duration-200 ${openBreakdown ? 'rotate-180' : ''}`}
+                    />
+                  </button>
 
+                  {openBreakdown && (
                     <div
-                      className="hairline-list"
+                      className="px-4 pb-4 pt-3 space-y-3"
                       style={{ borderTop: '1px solid var(--border-hairline)' }}
                     >
-                      {selectedCardMsi.map((msi) => {
-                        const progressPct = Math.min(
-                          100,
-                          Math.round((msi.installmentNumber / msi.totalInstallments) * 100)
-                        );
-                        const remainingAmount =
-                          msi.monthlyAmount * msi.remainingInstallmentsFromHere;
-                        return (
-                          <button
-                            key={msi.transaction.id}
-                            type="button"
-                            onClick={() => onEditTransaction(msi.transaction)}
-                            className="w-full text-left py-3 transition-opacity active:opacity-75 cursor-pointer"
+                      <div
+                        className="rounded-[14px] p-3 space-y-2 text-[12.5px]"
+                        style={{
+                          backgroundColor: 'var(--bg-card-subtle)',
+                          border: '1px solid var(--border-hairline)',
+                        }}
+                      >
+                        {selectedBanking.unpaidClosedBalance > 0 && (
+                          <div className="flex items-center justify-between gap-2">
+                            <span style={{ color: 'var(--text-secondary)' }}>
+                              Saldo pendiente de cortes cerrados
+                            </span>
+                            <Money
+                              amount={selectedBanking.unpaidClosedBalance}
+                              privacyMode={privacyMode}
+                              className="font-semibold tabular-nums"
+                            />
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between gap-2">
+                          <span style={{ color: 'var(--text-secondary)' }}>
+                            Gastos corrientes (ciclo en curso)
+                          </span>
+                          <Money
+                            amount={openCycle.trackedPureExpenses}
+                            privacyMode={privacyMode}
+                            className="font-semibold tabular-nums"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span style={{ color: 'var(--text-secondary)' }}>
+                            Suscripciones y fijos ({linkedServices.length})
+                          </span>
+                          <Money
+                            amount={openCycle.linkedServicesTotal}
+                            privacyMode={privacyMode}
+                            className="font-semibold tabular-nums"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span style={{ color: 'var(--text-secondary)' }}>
+                            Cuota MSI de este corte
+                          </span>
+                          <Money
+                            amount={selectedBanking.openCycleMsiDue}
+                            privacyMode={privacyMode}
+                            className="font-semibold tabular-nums"
+                          />
+                        </div>
+                        {selectedBanking.totalActiveMsiRemaining > 0 && (
+                          <div
+                            className="flex items-center justify-between gap-2 pt-2"
+                            style={{ borderTop: '1px solid var(--border-hairline)' }}
                           >
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="min-w-0">
-                                <p className="text-[13.5px] font-semibold truncate">
-                                  {msi.transaction.description}
-                                </p>
-                                <p
-                                  className="text-[11.5px] mt-0.5"
-                                  style={{ color: 'var(--text-secondary)' }}
-                                >
-                                  Mes {msi.installmentNumber} de {msi.totalInstallments} · Restan{' '}
-                                  <Money amount={remainingAmount} privacyMode={privacyMode} />
-                                </p>
-                              </div>
-                              <Money
-                                amount={msi.monthlyAmount}
-                                privacyMode={privacyMode}
-                                className="text-[13.5px] font-bold tabular-nums shrink-0"
-                              />
-                            </div>
-                            <div
-                              className="mt-2 h-1 w-full rounded-full overflow-hidden"
-                              style={{ backgroundColor: 'var(--bg-grouped)' }}
+                            <span style={{ color: 'var(--text-secondary)' }}>
+                              Saldo MSI pendiente bloqueado
+                            </span>
+                            <Money
+                              amount={selectedBanking.totalActiveMsiRemaining}
+                              privacyMode={privacyMode}
+                              className="font-semibold tabular-nums"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Linked Services inside Desglose del periodo */}
+                      {linkedServices.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between px-0.5">
+                            <span
+                              className="text-[11.5px] font-semibold uppercase tracking-[0.04em]"
+                              style={{ color: 'var(--text-secondary)' }}
                             >
-                              <div
-                                className="h-full rounded-full"
-                                style={{
-                                  width: `${progressPct}%`,
-                                  backgroundColor: 'var(--accent)',
-                                }}
+                              Servicios vinculados ({linkedServices.length})
+                            </span>
+                            <Money
+                              amount={openCycle.linkedServicesTotal}
+                              privacyMode={privacyMode}
+                              className="text-[12px] font-bold tabular-nums"
+                            />
+                          </div>
+                          <ul
+                            className="rounded-[14px] overflow-hidden hairline-list"
+                            style={{
+                              backgroundColor: 'var(--bg-card-subtle)',
+                              border: '1px solid var(--border-hairline)',
+                            }}
+                          >
+                            {linkedServices.map((svc) => {
+                              const pill = getLinkedServiceStatusPill(svc);
+                              return (
+                                <li key={svc.id}>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSelectLinkedService(svc)}
+                                    className="w-full px-3 py-2.5 flex items-center gap-2.5 text-left active:opacity-70 cursor-pointer"
+                                  >
+                                    {svc.subscription ? (
+                                      <BrandLogo
+                                        name={svc.subscription.name}
+                                        brandColor={svc.subscription.color}
+                                        logoSlug={svc.subscription.logoSlug}
+                                        customLogoUrl={svc.subscription.customLogoUrl}
+                                        badgeText={svc.subscription.badgeText}
+                                        size="xs"
+                                      />
+                                    ) : (
+                                      <CategoryIcon
+                                        category={svc.name}
+                                        size="sm"
+                                        customCategories={customCategories}
+                                        overrideColor={svc.budgetItem?.color}
+                                        overrideIcon={svc.budgetItem?.icon}
+                                      />
+                                    )}
+                                    <div className="min-w-0 flex-1">
+                                      <p className="text-[13px] font-semibold truncate">{svc.name}</p>
+                                      <p className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                                        Día {svc.billingDay} · {formatCycleDateShort(svc.chargeDate)}
+                                      </p>
+                                    </div>
+                                    <div className="text-right shrink-0">
+                                      <Money
+                                        amount={svc.amountMxn}
+                                        privacyMode={privacyMode}
+                                        className="text-[12.5px] font-semibold tabular-nums block"
+                                      />
+                                      <span
+                                        className="inline-block mt-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full"
+                                        style={{ backgroundColor: pill.bg, color: pill.color }}
+                                      >
+                                        {pill.label}
+                                      </span>
+                                    </div>
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      )}
+
+                      {lastClosedCycle.statement && (
+                        <p className="text-[11.5px] leading-snug px-0.5" style={{ color: 'var(--text-secondary)' }}>
+                          Último corte: Estado oficial{' '}
+                          <Money
+                            amount={lastClosedCycle.cycleAmount}
+                            privacyMode={privacyMode}
+                            className="font-semibold text-[var(--text-primary)]"
+                          />{' '}
+                          · Rastreado por Money{' '}
+                          <Money
+                            amount={lastClosedCycle.trackedTotal}
+                            privacyMode={privacyMode}
+                            className="font-semibold text-[var(--text-primary)]"
+                          />
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                {/* ACCORDION 2: Meses sin intereses (closed by default) */}
+                <section className="surface-card rounded-[20px] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setOpenMsi((v) => !v)}
+                    aria-expanded={openMsi}
+                    className="w-full px-4 py-3.5 flex items-center justify-between gap-2.5 text-left active:opacity-75 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <span
+                        className="h-8 w-8 rounded-[10px] flex items-center justify-center shrink-0"
+                        style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+                      >
+                        <Layers size={15} />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-[14px] font-semibold truncate">Meses sin intereses</p>
+                        <p className="text-[11.5px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                          {activeMsiPlans.length > 0 ? (
+                            <>
+                              {activeMsiPlans.length}{' '}
+                              {activeMsiPlans.length === 1 ? 'activo' : 'activos'} ·{' '}
+                              <Money
+                                amount={displayMsiHeaderMonthly}
+                                privacyMode={privacyMode}
+                                className="font-semibold text-[var(--accent)]"
                               />
-                            </div>
+                              /mes
+                            </>
+                          ) : (
+                            '0 planes activos'
+                          )}
+                        </p>
+                      </div>
+                    </div>
+                    <ChevronDown
+                      size={16}
+                      style={{ color: 'var(--text-tertiary)' }}
+                      className={`shrink-0 transition-transform duration-200 ${openMsi ? 'rotate-180' : ''}`}
+                    />
+                  </button>
+
+                  {openMsi && (
+                    <div
+                      className="px-4 pb-4 pt-3 space-y-3.5"
+                      style={{ borderTop: '1px solid var(--border-hairline)' }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onOpenNewMsi(card.id)}
+                        className="btn-secondary w-full text-[13px]"
+                      >
+                        <Plus size={15} style={{ color: 'var(--accent)' }} />
+                        Agregar MSI en {card.name}
+                      </button>
+
+                      {activeMsiPlans.length === 0 ? (
+                        <p
+                          className="text-[12.5px] text-center py-2"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          No tienes compras activas a meses sin intereses en esta tarjeta.
+                        </p>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {activeMsiPlans.map((plan) => {
+                            const progressPct = Math.min(
+                              100,
+                              Math.round((plan.paidCount / plan.totalInstallments) * 100)
+                            );
+                            return (
+                              <div
+                                key={plan.transaction.id}
+                                className="rounded-[16px] p-3.5 space-y-2.5"
+                                style={{
+                                  backgroundColor: 'var(--bg-card-subtle)',
+                                  border: '1px solid var(--border-hairline)',
+                                }}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-[13.5px] font-semibold truncate">
+                                      {plan.transaction.description}
+                                    </p>
+                                    <p
+                                      className="text-[11.5px] mt-0.5"
+                                      style={{ color: 'var(--text-secondary)' }}
+                                    >
+                                      <span className="font-semibold" style={{ color: 'var(--accent)' }}>
+                                        {plan.displayProgressLabel}
+                                      </span>
+                                      {' · '}Restan{' '}
+                                      <Money
+                                        amount={plan.remainingBalance}
+                                        privacyMode={privacyMode}
+                                        className="font-semibold text-[var(--text-primary)]"
+                                      />
+                                    </p>
+                                  </div>
+                                  <div className="text-right shrink-0">
+                                    <Money
+                                      amount={plan.nextInstallmentAmount}
+                                      privacyMode={privacyMode}
+                                      className="text-[13.5px] font-bold tabular-nums block"
+                                    />
+                                    <span className="text-[10.5px]" style={{ color: 'var(--text-tertiary)' }}>
+                                      {plan.isCurrentCyclePaid
+                                        ? `Próx. ${formatMonthLabel(plan.nextChargeCycleKey).split(' ')[0]}`
+                                        : 'En este corte'}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div
+                                  className="h-1.5 w-full rounded-full overflow-hidden"
+                                  style={{ backgroundColor: 'var(--bg-grouped)' }}
+                                >
+                                  <div
+                                    className="h-full rounded-full transition-all duration-300"
+                                    style={{
+                                      width: `${Math.max(4, progressPct)}%`,
+                                      backgroundColor: 'var(--accent)',
+                                    }}
+                                  />
+                                </div>
+
+                                {/* Quick MSI Actions */}
+                                <div className="flex items-center gap-1.5 pt-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => onAdvanceMsi(plan)}
+                                    className="flex-1 min-h-[34px] px-2 rounded-[10px] text-[11.5px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer active:scale-95"
+                                    style={{
+                                      backgroundColor: 'var(--accent-soft)',
+                                      color: 'var(--accent)',
+                                    }}
+                                  >
+                                    <FastForward size={12} />
+                                    Adelantar 1
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setLiquidatingMsi(plan)}
+                                    className="flex-1 min-h-[34px] px-2 rounded-[10px] text-[11.5px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer active:scale-95"
+                                    style={{
+                                      backgroundColor: 'var(--positive-soft)',
+                                      color: 'var(--positive)',
+                                    }}
+                                  >
+                                    <CheckCircle2 size={12} />
+                                    Liquidar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onEditTransaction(plan.transaction)}
+                                    aria-label={`Editar ${plan.transaction.description}`}
+                                    className="min-h-[34px] px-2.5 rounded-[10px] text-[11.5px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer active:scale-95"
+                                    style={{
+                                      backgroundColor: 'var(--bg-grouped)',
+                                      color: 'var(--text-secondary)',
+                                    }}
+                                  >
+                                    <Pencil size={12} />
+                                    Editar
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* 6-Month MSI Projection */}
+                      {hasAnyProjection && (
+                        <div
+                          className="rounded-[16px] p-3.5 space-y-2.5"
+                          style={{
+                            backgroundColor: 'var(--bg-card-subtle)',
+                            border: '1px solid var(--border-hairline)',
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className="text-[11px] font-semibold uppercase tracking-[0.04em]"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              Proyección MSI (6 cortes)
+                            </span>
+                            <span className="text-[10.5px]" style={{ color: 'var(--text-tertiary)' }}>
+                              Carga mensual
+                            </span>
+                          </div>
+
+                          <div className="space-y-2">
+                            {msiProjection6m.map((m, idx) => {
+                              const widthPct =
+                                m.amount > 0
+                                  ? Math.max(8, Math.round((m.amount / maxProjectionAmount) * 100))
+                                  : 0;
+                              return (
+                                <div key={m.cycleKey} className="space-y-1">
+                                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                                    <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
+                                      {m.label}
+                                      {idx === 0 ? ' (actual)' : ''}
+                                    </span>
+                                    <span className="font-semibold tabular-nums">
+                                      <Money amount={m.amount} privacyMode={privacyMode} />
+                                      <span
+                                        className="text-[10.5px] font-normal ml-1"
+                                        style={{ color: 'var(--text-tertiary)' }}
+                                      >
+                                        ({m.activePlans})
+                                      </span>
+                                    </span>
+                                  </div>
+                                  <div
+                                    className="h-1.5 w-full rounded-full overflow-hidden"
+                                    style={{ backgroundColor: 'var(--bg-grouped)' }}
+                                  >
+                                    <div
+                                      className="h-full rounded-full transition-all duration-300"
+                                      style={{
+                                        width: `${widthPct}%`,
+                                        backgroundColor:
+                                          idx === 0 ? 'var(--accent)' : 'rgba(10, 132, 255, 0.55)',
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Optional Settled MSI Sub-toggle */}
+                      {settledMsiPlans.length > 0 && (
+                        <div className="space-y-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setShowSettledMsi((v) => !v)}
+                            className="w-full py-1.5 flex items-center justify-between text-[12px] font-semibold cursor-pointer"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            <span>Ver liquidados ({settledMsiPlans.length})</span>
+                            <ChevronDown
+                              size={14}
+                              className={`transition-transform ${showSettledMsi ? 'rotate-180' : ''}`}
+                            />
                           </button>
+
+                          {showSettledMsi && (
+                            <ul
+                              className="rounded-[14px] overflow-hidden hairline-list"
+                              style={{
+                                backgroundColor: 'var(--bg-card-subtle)',
+                                border: '1px solid var(--border-hairline)',
+                              }}
+                            >
+                              {settledMsiPlans.map((tx) => (
+                                <li key={tx.id}>
+                                  <button
+                                    type="button"
+                                    onClick={() => onEditTransaction(tx)}
+                                    className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left active:opacity-70 cursor-pointer"
+                                  >
+                                    <div className="min-w-0">
+                                      <p className="text-[12.5px] font-semibold truncate">
+                                        {tx.description}
+                                      </p>
+                                      <p className="text-[11px]" style={{ color: 'var(--text-tertiary)' }}>
+                                        {tx.msiMonths} MSI ·{' '}
+                                        <Money amount={tx.amount} privacyMode={privacyMode} />
+                                      </p>
+                                    </div>
+                                    <span
+                                      className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full shrink-0"
+                                      style={{
+                                        backgroundColor: 'var(--positive-soft)',
+                                        color: 'var(--positive)',
+                                      }}
+                                    >
+                                      Liquidado
+                                    </span>
+                                  </button>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                {/* ACCORDION 3: Movimientos del periodo (closed by default) */}
+                <section className="surface-card rounded-[20px] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setOpenMovements((v) => !v)}
+                    aria-expanded={openMovements}
+                    className="w-full px-4 py-3.5 flex items-center justify-between gap-2.5 text-left active:opacity-75 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <span
+                        className="h-8 w-8 rounded-[10px] flex items-center justify-center shrink-0"
+                        style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+                      >
+                        <Receipt size={15} />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-[14px] font-semibold truncate">Movimientos del periodo</p>
+                        <p className="text-[11.5px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                          {openCycle.regularTransactions.length}{' '}
+                          {openCycle.regularTransactions.length === 1 ? 'cargo' : 'cargos'} ·{' '}
+                          <Money
+                            amount={openCycle.trackedRegularSpend}
+                            privacyMode={privacyMode}
+                            className="font-semibold text-[var(--text-primary)]"
+                          />
+                        </p>
+                      </div>
+                    </div>
+                    <ChevronDown
+                      size={16}
+                      style={{ color: 'var(--text-tertiary)' }}
+                      className={`shrink-0 transition-transform duration-200 ${openMovements ? 'rotate-180' : ''}`}
+                    />
+                  </button>
+
+                  {openMovements && (
+                    <div style={{ borderTop: '1px solid var(--border-hairline)' }}>
+                      {openCycle.regularTransactions.length === 0 ? (
+                        <p
+                          className="px-4 py-4 text-[12.5px] text-center"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          No hay gastos corrientes en el periodo abierto ({formatCycleDateShort(openCycle.dates.startDate)} – {formatCycleDateShort(openCycle.dates.cutoffDate)}).
+                        </p>
+                      ) : (
+                        <ul className="hairline-list">
+                          {openCycle.regularTransactions.map((tx) => (
+                            <li key={tx.id} className="px-4 py-3 flex items-center gap-2.5">
+                              <button
+                                type="button"
+                                onClick={() => onEditTransaction(tx)}
+                                className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer active:opacity-70"
+                              >
+                                <CategoryIcon
+                                  category={tx.category}
+                                  size="sm"
+                                  customCategories={customCategories}
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-[13px] font-semibold truncate">
+                                    {tx.description}
+                                  </p>
+                                  <p className="text-[11px] truncate" style={{ color: 'var(--text-tertiary)' }}>
+                                    {formatShortDate(tx.date)} · {tx.category}
+                                  </p>
+                                </div>
+                                <Money
+                                  amount={tx.amount}
+                                  privacyMode={privacyMode}
+                                  className="text-[13px] font-bold tabular-nums shrink-0"
+                                />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => onDeferToMsi(tx)}
+                                className="px-2.5 min-h-[30px] rounded-full text-[11px] font-semibold shrink-0 cursor-pointer active:scale-95"
+                                style={{
+                                  backgroundColor: 'var(--accent-soft)',
+                                  color: 'var(--accent)',
+                                }}
+                              >
+                                Diferir MSI
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                {/* ACCORDION 4: Historial de cortes grouped by Año -> Mes (closed by default) */}
+                <section className="surface-card rounded-[20px] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setOpenHistory((v) => !v)}
+                    aria-expanded={openHistory}
+                    className="w-full px-4 py-3.5 flex items-center justify-between gap-2.5 text-left active:opacity-75 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <span
+                        className="h-8 w-8 rounded-[10px] flex items-center justify-center shrink-0"
+                        style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+                      >
+                        <History size={15} />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-[14px] font-semibold truncate">
+                          Historial de cortes ({selectedBanking.history.length})
+                        </p>
+                        <p className="text-[11.5px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                          Agrupado por año y mes
+                        </p>
+                      </div>
+                    </div>
+                    <ChevronDown
+                      size={16}
+                      style={{ color: 'var(--text-tertiary)' }}
+                      className={`shrink-0 transition-transform duration-200 ${openHistory ? 'rotate-180' : ''}`}
+                    />
+                  </button>
+
+                  {openHistory && (
+                    <div
+                      className="divide-y"
+                      style={{
+                        borderTop: '1px solid var(--border-hairline)',
+                        borderColor: 'var(--border-hairline)',
+                      }}
+                    >
+                      {historyByYear.map((group, groupIdx) => {
+                        const isYearOpen = expandedHistoryYears[group.year] ?? groupIdx === 0;
+                        return (
+                          <div key={group.year}>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedHistoryYears((prev) => ({
+                                  ...prev,
+                                  [group.year]: !isYearOpen,
+                                }))
+                              }
+                              aria-expanded={isYearOpen}
+                              className="w-full px-4 py-2.5 flex items-center justify-between text-left cursor-pointer"
+                              style={{ backgroundColor: 'var(--bg-card-subtle)' }}
+                            >
+                              <span
+                                className="text-[12px] font-bold uppercase tracking-[0.05em]"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                {group.year} · {group.cycles.length}{' '}
+                                {group.cycles.length === 1 ? 'corte' : 'cortes'}
+                              </span>
+                              <ChevronDown
+                                size={15}
+                                style={{ color: 'var(--text-tertiary)' }}
+                                className={`transition-transform duration-200 ${isYearOpen ? 'rotate-180' : ''}`}
+                              />
+                            </button>
+
+                            {isYearOpen && (
+                              <ul
+                                className="hairline-list"
+                                style={{ borderTop: '1px solid var(--border-hairline)' }}
+                              >
+                                {group.cycles.map((cycle) => {
+                                  const badge = getHistoryStatusBadge(cycle);
+                                  const subtitleLabel = cycle.isOpen
+                                    ? `Periodo en curso · Límite ${formatCycleDateShort(cycle.dates.dueDate)}`
+                                    : cycle.isLastClosed
+                                      ? `Último corte · Límite ${formatCycleDateShort(cycle.dates.dueDate)}`
+                                      : `Límite ${formatCycleDateShort(cycle.dates.dueDate)}`;
+
+                                  return (
+                                    <li key={cycle.cycleKey}>
+                                      <button
+                                        type="button"
+                                        onClick={() => setDetailCycleKey(cycle.cycleKey)}
+                                        className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors active:opacity-70 cursor-pointer"
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex items-center gap-1.5 min-w-0">
+                                            <span className="text-[13.5px] font-semibold truncate">
+                                              Corte {formatCycleDateWithYear(cycle.dates.cutoffDate)}
+                                            </span>
+                                            {cycle.statement && (
+                                              <FileText
+                                                size={12}
+                                                style={{ color: 'var(--accent)' }}
+                                                className="shrink-0"
+                                                aria-label="Estado de cuenta archivado"
+                                              />
+                                            )}
+                                          </div>
+                                          <p
+                                            className="text-[11.5px] mt-0.5 truncate"
+                                            style={{ color: 'var(--text-secondary)' }}
+                                          >
+                                            {subtitleLabel}
+                                          </p>
+                                        </div>
+
+                                        <div className="flex items-center gap-2 shrink-0">
+                                          <div className="text-right">
+                                            <Money
+                                              amount={cycle.cycleAmount}
+                                              privacyMode={privacyMode}
+                                              className="text-[13.5px] font-bold tabular-nums block"
+                                            />
+                                            <span
+                                              className="inline-block mt-0.5 text-[10px] font-semibold px-2 py-0.5 rounded-full"
+                                              style={{ backgroundColor: badge.bg, color: badge.color }}
+                                            >
+                                              {badge.label}
+                                            </span>
+                                          </div>
+                                          <ChevronRight
+                                            size={15}
+                                            style={{ color: 'var(--text-tertiary)' }}
+                                            className="shrink-0"
+                                          />
+                                        </div>
+                                      </button>
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+                          </div>
                         );
                       })}
                     </div>
-                  </section>
-                )}
-
-                {/* Historial de cortes (Specific to Selected Card) */}
-                <section className="surface-card rounded-[22px] overflow-hidden">
-                  <div className="px-4.5 pt-4 pb-3 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <h3 className="text-[15.5px] font-semibold tracking-[-0.01em] truncate">
-                        Historial de cortes
-                      </h3>
-                      <p className="text-[11.5px] truncate" style={{ color: 'var(--text-secondary)' }}>
-                        {card.name} · Toca un periodo para ver el detalle
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => openStatementForCycle(lastClosedCycle.cycleKey)}
-                      className="text-[12.5px] font-semibold inline-flex items-center gap-0.5 shrink-0 cursor-pointer active:opacity-70"
-                      style={{ color: 'var(--accent)' }}
-                    >
-                      <Plus size={14} strokeWidth={2.4} />
-                      Cargar
-                    </button>
-                  </div>
-
-                  <ul
-                    className="hairline-list"
-                    style={{ borderTop: '1px solid var(--border-hairline)' }}
-                  >
-                    {selectedBanking.history.map((cycle) => {
-                      const badge = getHistoryStatusBadge(cycle);
-                      const subtitleLabel = cycle.isOpen
-                        ? `Periodo en curso · Límite ${formatCycleDateShort(cycle.dates.dueDate)}`
-                        : cycle.isLastClosed
-                          ? `Último corte · Límite ${formatCycleDateShort(cycle.dates.dueDate)}`
-                          : `Límite ${formatCycleDateShort(cycle.dates.dueDate)}`;
-
-                      return (
-                        <li key={cycle.cycleKey}>
-                          <button
-                            type="button"
-                            onClick={() => setDetailCycleKey(cycle.cycleKey)}
-                            className="w-full px-4.5 py-3.5 flex items-center justify-between gap-3 text-left transition-colors active:opacity-70 cursor-pointer"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2 min-w-0">
-                                <span className="text-[14px] font-semibold truncate">
-                                  Corte {formatCycleDateWithYear(cycle.dates.cutoffDate)}
-                                </span>
-                                {cycle.statement && (
-                                  <FileText
-                                    size={12}
-                                    style={{ color: 'var(--accent)' }}
-                                    className="shrink-0"
-                                    aria-label="Estado de cuenta capturado"
-                                  />
-                                )}
-                              </div>
-                              <p
-                                className="text-[11.5px] mt-0.5 truncate"
-                                style={{ color: 'var(--text-secondary)' }}
-                              >
-                                {subtitleLabel}
-                              </p>
-                            </div>
-
-                            <div className="flex items-center gap-2 shrink-0">
-                              <div className="text-right">
-                                <Money
-                                  amount={cycle.cycleAmount}
-                                  privacyMode={privacyMode}
-                                  className="text-[14px] font-bold tabular-nums block"
-                                />
-                                <span
-                                  className="inline-block mt-0.5 text-[10.5px] font-semibold px-2 py-0.5 rounded-full"
-                                  style={{ backgroundColor: badge.bg, color: badge.color }}
-                                >
-                                  {badge.label}
-                                </span>
-                              </div>
-                              <ChevronRight
-                                size={16}
-                                style={{ color: 'var(--text-tertiary)' }}
-                                className="shrink-0"
-                              />
-                            </div>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
+                  )}
                 </section>
-              </>
+              </div>
             );
           })()}
         </div>
@@ -1040,9 +1395,15 @@ export function CardsView({
             },
             {
               id: 'register-payment',
-              label: 'Registrar pago de tarjeta',
+              label: 'Marcar corte como pagado',
               icon: <CheckCircle2 size={18} />,
               onSelect: () => openPaymentForCycle(selectedBanking.lastClosedCycle),
+            },
+            {
+              id: 'import-sheet',
+              label: 'Importar / actualizar tarjetas (.xlsx / Sheets)',
+              icon: <FileSpreadsheet size={18} />,
+              onSelect: onOpenImport,
             },
             {
               id: 'toggle-digits',
@@ -1115,6 +1476,17 @@ export function CardsView({
             dueDate: cycle.dates.dueISO,
             effectiveCycleAmount: cycle.cycleAmount,
             status: nextStatus,
+            snapshot: {
+              trackedExpenses: cycle.trackedPureExpenses,
+              trackedServices: cycle.linkedServicesTotal,
+              trackedMsi: cycle.trackedMsiDue,
+            },
+            msiPlansInCycle: cycle.msiInstallments.map((m) => ({
+              txId: m.transaction.id,
+              currentPaidCount: m.paidCount,
+              installmentNumber: m.installmentNumber,
+              startCycleKey: m.startCycleKey,
+            })),
           })
         }
         onEditTransaction={onEditTransaction}
@@ -1129,6 +1501,23 @@ export function CardsView({
         onSave={(data, existingId, localImageDataUrl) => {
           if (existingId) onUpdateCard({ ...data, id: existingId }, localImageDataUrl);
           else onAddCard(data, localImageDataUrl);
+        }}
+      />
+
+      {/* Confirm Liquidate MSI Dialog */}
+      <ConfirmDialog
+        open={Boolean(liquidatingMsi)}
+        title="Liquidar plan MSI"
+        message={
+          liquidatingMsi
+            ? `¿Marcar "${liquidatingMsi.transaction.description}" como liquidado? Se liberará inmediatamente el saldo pendiente de tu línea de crédito.`
+            : ''
+        }
+        confirmLabel="Liquidar plan"
+        onCancel={() => setLiquidatingMsi(null)}
+        onConfirm={() => {
+          if (liquidatingMsi) onLiquidateMsi(liquidatingMsi.transaction);
+          setLiquidatingMsi(null);
         }}
       />
 

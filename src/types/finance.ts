@@ -17,7 +17,10 @@ export type IncomeCategory = 'Nómina' | 'Extra';
 
 export type Category = ExpenseCategory | IncomeCategory;
 
-export type MsiTerm = 3 | 6 | 9 | 12 | 18;
+export type MsiTerm = number;
+
+export const MSI_MIN_MONTHS = 2;
+export const MSI_MAX_MONTHS = 48;
 
 export type CardColorKey = 'obsidian' | 'ocean' | 'emerald' | 'ruby' | 'gold' | 'titanium';
 
@@ -102,7 +105,10 @@ export interface Transaction {
   date: string; // YYYY-MM-DD
   paymentMethodId: string; // 'debit' or creditCard.id
   isMsi?: boolean;
-  msiMonths?: MsiTerm;
+  msiMonths?: MsiTerm; // 2..48
+  msiPaidMonths?: number; // 0..msiMonths (includes prior paid installments & auto-advanced ones)
+  msiStartCycleKey?: string; // YYYY-MM cycle of installment #1
+  msiSettled?: boolean; // true when plan is fully paid / liquidated
   subscriptionId?: string; // optional link to Subscription for anti-duplication
 }
 
@@ -177,6 +183,13 @@ export type CardStatementMode = 'override' | 'add';
 
 export type CardStatementStatus = 'pending' | 'paid';
 
+export interface CardStatementSnapshot {
+  trackedExpenses: number;
+  trackedServices: number;
+  trackedMsi: number;
+  msiIdsAdvanced?: string[];
+}
+
 export interface CardStatement {
   id: string;
   cardId: string;
@@ -189,6 +202,7 @@ export interface CardStatement {
   status: CardStatementStatus;
   paidAt?: string; // YYYY-MM-DD
   note?: string;
+  snapshot?: CardStatementSnapshot;
 }
 
 /** Legacy category-to-limit map retained for backwards-compatible JSON imports and migration. */
@@ -218,7 +232,7 @@ export const EXPENSE_CATEGORIES: DefaultExpenseCategory[] = [
 
 export const INCOME_CATEGORIES: IncomeCategory[] = ['Nómina', 'Extra'];
 
-export const MSI_TERMS: MsiTerm[] = [3, 6, 9, 12, 18];
+export const MSI_TERMS: number[] = [3, 6, 9, 12, 15, 18, 24];
 
 export const CATEGORY_COLORS: Record<string, string> = {
   Súper: '#30D158',

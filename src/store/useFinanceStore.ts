@@ -35,6 +35,7 @@ import type {
   CardNetwork,
   CardStatement,
   CardStatementMode,
+  CardStatementSnapshot,
   CardStatementStatus,
   ColorSchemePreference,
   CreditCard,
@@ -54,8 +55,10 @@ import {
   CATEGORY_COLORS,
   EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
-  MSI_TERMS,
+  MSI_MAX_MONTHS,
+  MSI_MIN_MONTHS,
 } from '../types/finance';
+import { getBillingCycleDates, getCurrentAndLastClosedCycleKeys } from '../utils/cardBilling';
 
 const PRIVACY_STORAGE_KEY = 'money_privacy_mode';
 const SCHEME_STORAGE_KEY = 'money_color_scheme';
@@ -497,11 +500,34 @@ export function validateImportedData(raw: unknown): FinanceState | null {
             ? cleanCat
             : 'Extra'
           : cleanCat || 'Otros';
+      const cleanMsiMonths =
+        typeof t.msiMonths === 'number' && Number.isFinite(t.msiMonths)
+          ? Math.round(t.msiMonths)
+          : undefined;
       const hasValidMsi =
         t.type === 'expense' &&
         t.paymentMethodId !== 'debit' &&
         t.isMsi === true &&
-        MSI_TERMS.includes(t.msiMonths as (typeof MSI_TERMS)[number]);
+        cleanMsiMonths !== undefined &&
+        cleanMsiMonths >= MSI_MIN_MONTHS &&
+        cleanMsiMonths <= MSI_MAX_MONTHS;
+      const cleanPaidMonths =
+        hasValidMsi && typeof t.msiPaidMonths === 'number' && Number.isFinite(t.msiPaidMonths)
+          ? Math.min(cleanMsiMonths!, Math.max(0, Math.round(t.msiPaidMonths)))
+          : undefined;
+      const cleanStartCycleKey =
+        hasValidMsi &&
+        typeof t.msiStartCycleKey === 'string' &&
+        CYCLE_KEY_REGEX.test(t.msiStartCycleKey.trim())
+          ? t.msiStartCycleKey.trim()
+          : undefined;
+      const cleanSettled =
+        hasValidMsi && typeof t.msiSettled === 'boolean' ? t.msiSettled : undefined;
+      const cleanSubId =
+        t.type === 'expense' && typeof t.subscriptionId === 'string'
+          ? cleanSingleLine(t.subscriptionId, 64) || undefined
+          : undefined;
+
       return {
         id: t.id.slice(0, 64),
         type: t.type,
@@ -510,7 +536,16 @@ export function validateImportedData(raw: unknown): FinanceState | null {
         category: validCat,
         date: t.date,
         paymentMethodId: t.type === 'income' ? 'debit' : t.paymentMethodId.slice(0, 64),
-        ...(hasValidMsi ? { isMsi: true, msiMonths: t.msiMonths } : {}),
+        ...(cleanSubId ? { subscriptionId: cleanSubId } : {}),
+        ...(hasValidMsi
+          ? {
+              isMsi: true,
+              msiMonths: cleanMsiMonths,
+              ...(cleanPaidMonths !== undefined ? { msiPaidMonths: cleanPaidMonths } : {}),
+              ...(cleanStartCycleKey ? { msiStartCycleKey: cleanStartCycleKey } : {}),
+              ...(cleanSettled !== undefined ? { msiSettled: cleanSettled } : {}),
+            }
+          : {}),
       };
     });
 
@@ -551,6 +586,66 @@ export function validateImportedData(raw: unknown): FinanceState | null {
 
 const CYCLE_KEY_REGEX = /^[0-9]{4}-(0[1-9]|1[0-2])$/;
 
+export interface CycleMsiAdvanceTarget {
+  txId: string;
+  currentPaidCount: number;
+  installmentNumber: number;
+  startCycleKey: string;
+}
+
+export interface CardUpsertCreateItem {
+  card: Omit<CreditCard, 'id'>;
+  statementAmount?: number;
+  statementStatus?: CardStatementStatus;
+}
+
+export interface CardUpsertUpdateItem {
+  existingCard: CreditCard;
+  limit: number;
+  cutoffDay?: number;
+  paymentDueDay?: number;
+  statementAmount?: number;
+  statementStatus?: CardStatementStatus;
+}
+
+function sanitizeCardStatementSnapshot(raw: unknown): CardStatementSnapshot | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const trackedExpenses =
+    typeof obj.trackedExpenses === 'number' && Number.isFinite(obj.trackedExpenses)
+      ? Math.min(100000000, Math.max(0, Math.round(obj.trackedExpenses * 100) / 100))
+      : 0;
+  const trackedServices =
+    typeof obj.trackedServices === 'number' && Number.isFinite(obj.trackedServices)
+      ? Math.min(100000000, Math.max(0, Math.round(obj.trackedServices * 100) / 100))
+      : 0;
+  const trackedMsi =
+    typeof obj.trackedMsi === 'number' && Number.isFinite(obj.trackedMsi)
+      ? Math.min(100000000, Math.max(0, Math.round(obj.trackedMsi * 100) / 100))
+      : 0;
+
+  let msiIdsAdvanced: string[] | undefined;
+  if (Array.isArray(obj.msiIdsAdvanced)) {
+    const cleanIds: string[] = [];
+    const seen = new Set<string>();
+    for (const id of obj.msiIdsAdvanced.slice(0, 50)) {
+      const cleanId = cleanSingleLine(id, 64);
+      if (cleanId && !seen.has(cleanId)) {
+        seen.add(cleanId);
+        cleanIds.push(cleanId);
+      }
+    }
+    if (cleanIds.length > 0) msiIdsAdvanced = cleanIds;
+  }
+
+  return {
+    trackedExpenses,
+    trackedServices,
+    trackedMsi,
+    ...(msiIdsAdvanced ? { msiIdsAdvanced } : {}),
+  };
+}
+
 function sanitizeCardStatements(raw: unknown): CardStatement[] {
   if (!Array.isArray(raw)) return [];
   const items: CardStatement[] = [];
@@ -577,7 +672,7 @@ function sanitizeCardStatements(raw: unknown): CardStatement[] {
     if (seenKeys.has(dedupeKey)) continue;
     seenKeys.add(dedupeKey);
 
-    const rawId = cleanSingleLine(obj.id, 80);
+    const rawId = cleanSingleLine(obj.id, 128);
     const id = rawId || `stmt-${cardId}-${cycleKey}`;
     const statementAmount =
       typeof obj.statementAmount === 'number' && Number.isFinite(obj.statementAmount)
@@ -594,6 +689,7 @@ function sanitizeCardStatements(raw: unknown): CardStatement[] {
         ? obj.paidAt.trim()
         : undefined;
     const note = cleanSingleLine(obj.note, 140) || undefined;
+    const snapshot = sanitizeCardStatementSnapshot(obj.snapshot);
 
     items.push({
       id,
@@ -607,9 +703,44 @@ function sanitizeCardStatements(raw: unknown): CardStatement[] {
       status,
       ...(paidAt ? { paidAt } : {}),
       ...(note ? { note } : {}),
+      ...(snapshot ? { snapshot } : {}),
     });
   }
   return items;
+}
+
+function cardStatementDocId(ownerId: string, cardId: string, cycleKey: string): string {
+  const safeOwner = ownerId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeCard = cardId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `stmt_${safeOwner}_${safeCard}_${cycleKey}`;
+}
+
+function serializeCardStatementForFirestore(ownerId: string, stmt: CardStatement) {
+  const clean = sanitizeCardStatements([stmt])[0] ?? stmt;
+  const docData: Record<string, unknown> = {
+    ownerId,
+    cardId: clean.cardId,
+    cycleKey: clean.cycleKey,
+    cutoffDate: clean.cutoffDate,
+    dueDate: clean.dueDate,
+    statementAmount: clean.statementAmount,
+    mode: clean.mode,
+    paidAmount: clean.paidAmount,
+    status: clean.status,
+  };
+  if (clean.paidAt) docData.paidAt = clean.paidAt;
+  if (clean.note) docData.note = clean.note;
+  if (clean.snapshot) {
+    docData.snapshot = {
+      trackedExpenses: clean.snapshot.trackedExpenses,
+      trackedServices: clean.snapshot.trackedServices,
+      trackedMsi: clean.snapshot.trackedMsi,
+      ...(clean.snapshot.msiIdsAdvanced && clean.snapshot.msiIdsAdvanced.length > 0
+        ? { msiIdsAdvanced: clean.snapshot.msiIdsAdvanced }
+        : {}),
+    };
+  }
+  return docData;
 }
 
 function serializeTransactionForFirestore(ownerId: string, tx: Omit<Transaction, 'id'>) {
@@ -622,12 +753,17 @@ function serializeTransactionForFirestore(ownerId: string, tx: Omit<Transaction,
       : cleanCat || 'Otros';
 
   const paymentMethodId = tx.type === 'income' ? 'debit' : tx.paymentMethodId.slice(0, 64);
+  const cleanMsiMonths =
+    typeof tx.msiMonths === 'number' && Number.isFinite(tx.msiMonths)
+      ? Math.round(tx.msiMonths)
+      : undefined;
   const validMsi =
     tx.type === 'expense' &&
     paymentMethodId !== 'debit' &&
     tx.isMsi === true &&
-    tx.msiMonths !== undefined &&
-    MSI_TERMS.includes(tx.msiMonths);
+    cleanMsiMonths !== undefined &&
+    cleanMsiMonths >= MSI_MIN_MONTHS &&
+    cleanMsiMonths <= MSI_MAX_MONTHS;
 
   const base: Record<string, unknown> = {
     ownerId,
@@ -639,9 +775,23 @@ function serializeTransactionForFirestore(ownerId: string, tx: Omit<Transaction,
     paymentMethodId,
   };
 
-  if (validMsi) {
+  if (tx.type === 'expense' && tx.subscriptionId) {
+    const cleanSubId = cleanSingleLine(tx.subscriptionId, 64);
+    if (cleanSubId) base.subscriptionId = cleanSubId;
+  }
+
+  if (validMsi && cleanMsiMonths !== undefined) {
     base.isMsi = true;
-    base.msiMonths = tx.msiMonths;
+    base.msiMonths = cleanMsiMonths;
+    if (typeof tx.msiPaidMonths === 'number' && Number.isFinite(tx.msiPaidMonths)) {
+      base.msiPaidMonths = Math.min(cleanMsiMonths, Math.max(0, Math.round(tx.msiPaidMonths)));
+    }
+    if (typeof tx.msiStartCycleKey === 'string' && CYCLE_KEY_REGEX.test(tx.msiStartCycleKey.trim())) {
+      base.msiStartCycleKey = tx.msiStartCycleKey.trim();
+    }
+    if (typeof tx.msiSettled === 'boolean') {
+      base.msiSettled = tx.msiSettled;
+    }
   }
 
   return base;
@@ -735,6 +885,9 @@ function serializeBudgetItemForFirestore(item: BudgetItem) {
     limit: clean.limit,
     type: clean.type,
     ...(clean.type === 'fixed' && clean.dueDay !== undefined ? { dueDay: clean.dueDay } : {}),
+    ...(clean.type === 'fixed' && clean.paymentMethodId
+      ? { paymentMethodId: clean.paymentMethodId }
+      : {}),
     ...(clean.color ? { color: clean.color } : {}),
     ...(clean.icon ? { icon: clean.icon } : {}),
   };
@@ -928,12 +1081,15 @@ export function useFinanceStore() {
   const latestCardStatementsRef = useRef<CardStatement[]>(state.cardStatements);
   latestCardStatementsRef.current = state.cardStatements;
 
+  const migratedStatementsUidRef = useRef<string | null>(null);
+
   useEffect(() => {
     let unsubTx: Unsubscribe | null = null;
     let unsubCards: Unsubscribe | null = null;
     let unsubBudgetItems: Unsubscribe | null = null;
     let unsubCustomCats: Unsubscribe | null = null;
     let unsubSubs: Unsubscribe | null = null;
+    let unsubStatements: Unsubscribe | null = null;
 
     const cleanupListeners = () => {
       unsubTx?.();
@@ -941,11 +1097,13 @@ export function useFinanceStore() {
       unsubBudgetItems?.();
       unsubCustomCats?.();
       unsubSubs?.();
+      unsubStatements?.();
       unsubTx = null;
       unsubCards = null;
       unsubBudgetItems = null;
       unsubCustomCats = null;
       unsubSubs = null;
+      unsubStatements = null;
     };
 
     const unsubAuth = onAuthStateChanged(auth, (currentUser) => {
@@ -954,6 +1112,7 @@ export function useFinanceStore() {
       setAuthLoading(false);
 
       if (!currentUser) {
+        migratedStatementsUidRef.current = null;
         setCloudReady(false);
         setState(createInitialLocalState());
         return;
@@ -967,8 +1126,16 @@ export function useFinanceStore() {
       let loadedBudgetItems = false;
       let loadedCustomCats = false;
       let loadedSubs = false;
+      let loadedStatements = false;
       const markLoaded = () => {
-        if (loadedTx && loadedCards && loadedBudgetItems && loadedCustomCats && loadedSubs) {
+        if (
+          loadedTx &&
+          loadedCards &&
+          loadedBudgetItems &&
+          loadedCustomCats &&
+          loadedSubs &&
+          loadedStatements
+        ) {
           setCloudReady(true);
         }
       };
@@ -982,6 +1149,33 @@ export function useFinanceStore() {
         (snap) => {
           const transactions: Transaction[] = snap.docs.map((d) => {
             const data = d.data();
+            const isMsi =
+              data.isMsi === true &&
+              typeof data.msiMonths === 'number' &&
+              Number.isFinite(data.msiMonths) &&
+              data.msiMonths >= MSI_MIN_MONTHS &&
+              data.msiMonths <= MSI_MAX_MONTHS;
+            const msiMonths = isMsi ? Math.round(data.msiMonths) : undefined;
+            const msiPaidMonths =
+              isMsi &&
+              msiMonths !== undefined &&
+              typeof data.msiPaidMonths === 'number' &&
+              Number.isFinite(data.msiPaidMonths)
+                ? Math.min(msiMonths, Math.max(0, Math.round(data.msiPaidMonths)))
+                : undefined;
+            const msiStartCycleKey =
+              isMsi &&
+              typeof data.msiStartCycleKey === 'string' &&
+              CYCLE_KEY_REGEX.test(data.msiStartCycleKey)
+                ? data.msiStartCycleKey
+                : undefined;
+            const msiSettled =
+              isMsi && typeof data.msiSettled === 'boolean' ? data.msiSettled : undefined;
+            const subscriptionId =
+              data.type !== 'income' && typeof data.subscriptionId === 'string'
+                ? cleanSingleLine(data.subscriptionId, 64) || undefined
+                : undefined;
+
             return {
               id: d.id,
               type: data.type === 'income' ? 'income' : 'expense',
@@ -990,7 +1184,16 @@ export function useFinanceStore() {
               category: String(data.category ?? 'Otros'),
               date: String(data.date ?? ''),
               paymentMethodId: String(data.paymentMethodId ?? 'debit'),
-              ...(data.isMsi ? { isMsi: true, msiMonths: data.msiMonths } : {}),
+              ...(subscriptionId ? { subscriptionId } : {}),
+              ...(isMsi && msiMonths !== undefined
+                ? {
+                    isMsi: true,
+                    msiMonths,
+                    ...(msiPaidMonths !== undefined ? { msiPaidMonths } : {}),
+                    ...(msiStartCycleKey ? { msiStartCycleKey } : {}),
+                    ...(msiSettled !== undefined ? { msiSettled } : {}),
+                  }
+                : {}),
             };
           });
           loadedTx = true;
@@ -1063,6 +1266,73 @@ export function useFinanceStore() {
           markLoaded();
         },
         (err) => handleFirestoreError(err, OperationType.LIST, 'subscriptions')
+      );
+
+      // Real-time Firestore cardStatements sync + silent one-time migration from localStorage
+      const statementsQuery = query(
+        collection(db, 'cardStatements'),
+        where('ownerId', '==', currentUser.uid)
+      );
+      unsubStatements = onSnapshot(
+        statementsQuery,
+        (snap) => {
+          const alreadyChecked = migratedStatementsUidRef.current === currentUser.uid;
+          if (snap.empty && !alreadyChecked) {
+            migratedStatementsUidRef.current = currentUser.uid;
+            const localStmts = loadLocalCardStatements();
+            if (localStmts.length > 0) {
+              void (async () => {
+                try {
+                  const cloudCardsSnap = await getDocs(cardsQuery);
+                  const ownedCardIds = new Set(cloudCardsSnap.docs.map((d) => d.id));
+                  const eligible = localStmts
+                    .filter((stmt) => ownedCardIds.has(stmt.cardId))
+                    .map((stmt) => ({
+                      ...stmt,
+                      id: cardStatementDocId(currentUser.uid, stmt.cardId, stmt.cycleKey),
+                    }));
+                  if (eligible.length === 0) return;
+                  latestCardStatementsRef.current = eligible;
+                  saveLocalCardStatements(eligible);
+                  setState((prev) => ({ ...prev, cardStatements: eligible }));
+                  for (let i = 0; i < eligible.length; i += 400) {
+                    const batch = writeBatch(db);
+                    for (const stmt of eligible.slice(i, i + 400)) {
+                      batch.set(
+                        doc(db, 'cardStatements', stmt.id),
+                        serializeCardStatementForFirestore(currentUser.uid, stmt)
+                      );
+                    }
+                    await batch.commit();
+                  }
+                } catch (err) {
+                  console.warn('No se pudieron migrar los estados de cuenta locales a la nube', err);
+                }
+              })();
+              loadedStatements = true;
+              markLoaded();
+              return;
+            }
+          }
+
+          migratedStatementsUidRef.current = currentUser.uid;
+          const cloudStatements = sanitizeCardStatements(
+            snap.docs.map((d) => ({
+              ...(d.data() as Record<string, unknown>),
+              id: d.id,
+            }))
+          );
+          latestCardStatementsRef.current = cloudStatements;
+          saveLocalCardStatements(cloudStatements);
+          loadedStatements = true;
+          setState((prev) => ({ ...prev, cardStatements: cloudStatements }));
+          markLoaded();
+        },
+        (err) => {
+          console.warn('No se pudo sincronizar cardStatements desde Firestore; usando respaldo local', err);
+          loadedStatements = true;
+          markLoaded();
+        }
       );
 
       // One-time silent migration from legacy single budgets/{uid} document into O(1) subcollections
@@ -1397,7 +1667,7 @@ export function useFinanceStore() {
         }
         const batch = writeBatch(db);
         batch.delete(doc(db, 'cards', id));
-        const [orphanedTx, orphanedSubs] = await Promise.all([
+        const [orphanedTx, orphanedSubs, allUserStatements] = await Promise.all([
           getDocs(
             query(
               collection(db, 'transactions'),
@@ -1412,7 +1682,18 @@ export function useFinanceStore() {
               where('paymentMethodId', '==', id)
             )
           ),
+          getDocs(query(collection(db, 'cardStatements'), where('ownerId', '==', u.uid))).catch(
+            () => null
+          ),
         ]);
+
+        if (allUserStatements) {
+          for (const stmtDoc of allUserStatements.docs) {
+            if (stmtDoc.data().cardId === id) {
+              batch.delete(stmtDoc.ref);
+            }
+          }
+        }
 
         for (const txDoc of orphanedTx.docs) {
           const data = txDoc.data();
@@ -1742,14 +2023,23 @@ export function useFinanceStore() {
       const u = await ensureAuthenticatedUser();
       if (!u) return false;
       try {
-        const [existingTx, existingCards, existingSubs, existingBudgetItems, existingCustomCats] =
-          await Promise.all([
-            getDocs(query(collection(db, 'transactions'), where('ownerId', '==', u.uid))),
-            getDocs(query(collection(db, 'cards'), where('ownerId', '==', u.uid))),
-            getDocs(query(collection(db, 'subscriptions'), where('ownerId', '==', u.uid))),
-            getDocs(collection(db, 'budgets', u.uid, 'items')),
-            getDocs(collection(db, 'budgets', u.uid, 'customCategories')),
-          ]);
+        const [
+          existingTx,
+          existingCards,
+          existingSubs,
+          existingBudgetItems,
+          existingCustomCats,
+          existingStatements,
+        ] = await Promise.all([
+          getDocs(query(collection(db, 'transactions'), where('ownerId', '==', u.uid))),
+          getDocs(query(collection(db, 'cards'), where('ownerId', '==', u.uid))),
+          getDocs(query(collection(db, 'subscriptions'), where('ownerId', '==', u.uid))),
+          getDocs(collection(db, 'budgets', u.uid, 'items')),
+          getDocs(collection(db, 'budgets', u.uid, 'customCategories')),
+          getDocs(query(collection(db, 'cardStatements'), where('ownerId', '==', u.uid))).catch(
+            () => null
+          ),
+        ]);
 
         const batch = writeBatch(db);
         for (const d of existingTx.docs) batch.delete(d.ref);
@@ -1757,6 +2047,9 @@ export function useFinanceStore() {
         for (const d of existingSubs.docs) batch.delete(d.ref);
         for (const d of existingBudgetItems.docs) batch.delete(d.ref);
         for (const d of existingCustomCats.docs) batch.delete(d.ref);
+        if (existingStatements) {
+          for (const d of existingStatements.docs) batch.delete(d.ref);
+        }
         batch.delete(doc(db, 'budgets', u.uid));
 
         const cardIdMap = new Map<string, string>();
@@ -1806,7 +2099,11 @@ export function useFinanceStore() {
             .map((stmt) => {
               const mappedCardId = cardIdMap.get(stmt.cardId);
               if (!mappedCardId) return null;
-              return { ...stmt, cardId: mappedCardId, id: `stmt-${mappedCardId}-${stmt.cycleKey}` };
+              return {
+                ...stmt,
+                cardId: mappedCardId,
+                id: cardStatementDocId(u.uid, mappedCardId, stmt.cycleKey),
+              };
             })
             .filter(Boolean)
         );
@@ -1829,6 +2126,21 @@ export function useFinanceStore() {
           );
         }
         await batch.commit();
+
+        if (remappedStatements.length > 0) {
+          try {
+            const stmtBatch = writeBatch(db);
+            for (const stmt of remappedStatements.slice(0, 400)) {
+              stmtBatch.set(
+                doc(db, 'cardStatements', stmt.id),
+                serializeCardStatementForFirestore(u.uid, stmt)
+              );
+            }
+            await stmtBatch.commit();
+          } catch (stmtErr) {
+            console.warn('No se pudieron subir los estados de cuenta restaurados a la nube', stmtErr);
+          }
+        }
         return true;
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, 'batch-replace');
@@ -1845,6 +2157,107 @@ export function useFinanceStore() {
     return clean;
   }, []);
 
+  const syncStatementToCloud = useCallback((record: CardStatement) => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return;
+    const docId = cardStatementDocId(currentUser.uid, record.cardId, record.cycleKey);
+    void setDoc(
+      doc(db, 'cardStatements', docId),
+      serializeCardStatementForFirestore(currentUser.uid, { ...record, id: docId })
+    ).catch((err) => {
+      console.warn('No se pudo sincronizar el estado de cuenta en la nube', err);
+    });
+  }, []);
+
+  const applyCyclePaidMsiAdvancement = useCallback(
+    (
+      existingSnapshot: CardStatementSnapshot | undefined,
+      incomingSnapshot: Omit<CardStatementSnapshot, 'msiIdsAdvanced'> | undefined,
+      msiPlansInCycle: CycleMsiAdvanceTarget[] | undefined
+    ): {
+      mergedSnapshot: CardStatementSnapshot | undefined;
+      advancedMsiCount: number;
+      settledMsiCount: number;
+    } => {
+      const alreadyAdvanced = new Set(existingSnapshot?.msiIdsAdvanced ?? []);
+      const targets = (msiPlansInCycle ?? []).filter((t) => !alreadyAdvanced.has(t.txId));
+
+      let advancedMsiCount = 0;
+      let settledMsiCount = 0;
+      const newlyAdvancedIds: string[] = [];
+      const updatedTxsToSync: Transaction[] = [];
+
+      if (targets.length > 0) {
+        const targetById = new Map(targets.map((t) => [t.txId, t]));
+        const nextTransactions = latestTransactionsRef.current.map((tx) => {
+          const target = targetById.get(tx.id);
+          if (!target || !tx.isMsi || !tx.msiMonths || tx.msiSettled) return tx;
+
+          const totalMonths = Math.min(
+            MSI_MAX_MONTHS,
+            Math.max(MSI_MIN_MONTHS, Math.round(tx.msiMonths))
+          );
+          const nextPaid = Math.min(
+            totalMonths,
+            Math.max(target.currentPaidCount + 1, target.installmentNumber)
+          );
+          const nextSettled = nextPaid >= totalMonths;
+          const updatedTx: Transaction = {
+            ...tx,
+            msiMonths: totalMonths,
+            msiPaidMonths: nextPaid,
+            msiStartCycleKey: tx.msiStartCycleKey ?? target.startCycleKey,
+            msiSettled: nextSettled,
+          };
+          advancedMsiCount += 1;
+          if (nextSettled) settledMsiCount += 1;
+          newlyAdvancedIds.push(tx.id);
+          updatedTxsToSync.push(updatedTx);
+          return updatedTx;
+        });
+
+        if (updatedTxsToSync.length > 0) {
+          latestTransactionsRef.current = nextTransactions;
+          setState((prev) => ({ ...prev, transactions: nextTransactions }));
+
+          const currentUser = auth.currentUser;
+          if (currentUser) {
+            void (async () => {
+              try {
+                const batch = writeBatch(db);
+                for (const tx of updatedTxsToSync) {
+                  const { id, ...rest } = tx;
+                  batch.set(
+                    doc(db, 'transactions', id),
+                    serializeTransactionForFirestore(currentUser.uid, rest)
+                  );
+                }
+                await batch.commit();
+              } catch (err) {
+                console.warn('No se pudieron avanzar los planes MSI en la nube', err);
+              }
+            })();
+          }
+        }
+      }
+
+      const combinedIds = Array.from(new Set([...alreadyAdvanced, ...newlyAdvancedIds]));
+      const baseSnap = incomingSnapshot ?? existingSnapshot;
+      const mergedSnapshot: CardStatementSnapshot | undefined =
+        baseSnap || combinedIds.length > 0
+          ? {
+              trackedExpenses: baseSnap?.trackedExpenses ?? 0,
+              trackedServices: baseSnap?.trackedServices ?? 0,
+              trackedMsi: baseSnap?.trackedMsi ?? 0,
+              ...(combinedIds.length > 0 ? { msiIdsAdvanced: combinedIds } : {}),
+            }
+          : undefined;
+
+      return { mergedSnapshot, advancedMsiCount, settledMsiCount };
+    },
+    []
+  );
+
   const saveCardStatement = useCallback(
     (payload: {
       cardId: string;
@@ -1857,6 +2270,8 @@ export function useFinanceStore() {
       paidAmount?: number;
       paidAt?: string;
       note?: string;
+      snapshot?: Omit<CardStatementSnapshot, 'msiIdsAdvanced'>;
+      msiPlansInCycle?: CycleMsiAdvanceTarget[];
     }): CardStatement => {
       const now = new Date();
       const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
@@ -1878,8 +2293,18 @@ export function useFinanceStore() {
         status === 'paid' ? (payload.paidAt ?? existing?.paidAt ?? todayISO) : undefined;
       const cleanNote = cleanSingleLine(payload.note, 140) || undefined;
 
+      const { mergedSnapshot } =
+        status === 'paid'
+          ? applyCyclePaidMsiAdvancement(existing?.snapshot, payload.snapshot, payload.msiPlansInCycle)
+          : { mergedSnapshot: existing?.snapshot };
+
+      const uid = auth.currentUser?.uid;
+      const id = uid
+        ? cardStatementDocId(uid, payload.cardId, payload.cycleKey)
+        : (existing?.id ?? `stmt-${payload.cardId}-${payload.cycleKey}`);
+
       const record: CardStatement = {
-        id: existing?.id ?? `stmt-${payload.cardId}-${payload.cycleKey}`,
+        id,
         cardId: payload.cardId,
         cycleKey: payload.cycleKey,
         cutoffDate: payload.cutoffDate,
@@ -1890,15 +2315,17 @@ export function useFinanceStore() {
         status,
         ...(paidAt ? { paidAt } : {}),
         ...(cleanNote ? { note: cleanNote } : {}),
+        ...(mergedSnapshot ? { snapshot: mergedSnapshot } : {}),
       };
 
       const others = latestCardStatementsRef.current.filter(
         (s) => !(s.cardId === payload.cardId && s.cycleKey === payload.cycleKey)
       );
       commitLocalCardStatements([record, ...others]);
+      syncStatementToCloud(record);
       return record;
     },
-    [commitLocalCardStatements]
+    [commitLocalCardStatements, syncStatementToCloud, applyCyclePaidMsiAdvancement]
   );
 
   const recordCardStatementPayment = useCallback(
@@ -1911,7 +2338,9 @@ export function useFinanceStore() {
       paymentAmount: number;
       markFullyPaid?: boolean;
       note?: string;
-    }): CardStatement => {
+      snapshot?: Omit<CardStatementSnapshot, 'msiIdsAdvanced'>;
+      msiPlansInCycle?: CycleMsiAdvanceTarget[];
+    }): { statement: CardStatement; advancedMsiCount: number; settledMsiCount: number } => {
       const now = new Date();
       const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
       const existing = latestCardStatementsRef.current.find(
@@ -1925,8 +2354,21 @@ export function useFinanceStore() {
         : Math.round((prevPaid + cleanPayment) * 100) / 100;
       const isPaid = params.markFullyPaid || nextPaid >= cleanEffective - 0.005;
 
+      const { mergedSnapshot, advancedMsiCount, settledMsiCount } = isPaid
+        ? applyCyclePaidMsiAdvancement(existing?.snapshot, params.snapshot, params.msiPlansInCycle)
+        : {
+            mergedSnapshot: existing?.snapshot,
+            advancedMsiCount: 0,
+            settledMsiCount: 0,
+          };
+
+      const uid = auth.currentUser?.uid;
+      const id = uid
+        ? cardStatementDocId(uid, params.cardId, params.cycleKey)
+        : (existing?.id ?? `stmt-${params.cardId}-${params.cycleKey}`);
+
       const record: CardStatement = {
-        id: existing?.id ?? `stmt-${params.cardId}-${params.cycleKey}`,
+        id,
         cardId: params.cardId,
         cycleKey: params.cycleKey,
         cutoffDate: existing?.cutoffDate ?? params.cutoffDate,
@@ -1939,15 +2381,17 @@ export function useFinanceStore() {
         ...(cleanSingleLine(params.note ?? existing?.note, 140)
           ? { note: cleanSingleLine(params.note ?? existing?.note, 140) }
           : {}),
+        ...(mergedSnapshot ? { snapshot: mergedSnapshot } : {}),
       };
 
       const others = latestCardStatementsRef.current.filter(
         (s) => !(s.cardId === params.cardId && s.cycleKey === params.cycleKey)
       );
       commitLocalCardStatements([record, ...others]);
-      return record;
+      syncStatementToCloud(record);
+      return { statement: record, advancedMsiCount, settledMsiCount };
     },
-    [commitLocalCardStatements]
+    [commitLocalCardStatements, syncStatementToCloud, applyCyclePaidMsiAdvancement]
   );
 
   const markCardStatementStatus = useCallback(
@@ -1958,7 +2402,9 @@ export function useFinanceStore() {
       dueDate: string;
       effectiveCycleAmount: number;
       status: CardStatementStatus;
-    }): CardStatement => {
+      snapshot?: Omit<CardStatementSnapshot, 'msiIdsAdvanced'>;
+      msiPlansInCycle?: CycleMsiAdvanceTarget[];
+    }): { statement: CardStatement; advancedMsiCount: number; settledMsiCount: number } => {
       const now = new Date();
       const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
       const existing = latestCardStatementsRef.current.find(
@@ -1967,8 +2413,21 @@ export function useFinanceStore() {
       const cleanEffective = Math.max(0, Math.round(params.effectiveCycleAmount * 100) / 100);
       const isPaid = params.status === 'paid';
 
+      const { mergedSnapshot, advancedMsiCount, settledMsiCount } = isPaid
+        ? applyCyclePaidMsiAdvancement(existing?.snapshot, params.snapshot, params.msiPlansInCycle)
+        : {
+            mergedSnapshot: existing?.snapshot,
+            advancedMsiCount: 0,
+            settledMsiCount: 0,
+          };
+
+      const uid = auth.currentUser?.uid;
+      const id = uid
+        ? cardStatementDocId(uid, params.cardId, params.cycleKey)
+        : (existing?.id ?? `stmt-${params.cardId}-${params.cycleKey}`);
+
       const record: CardStatement = {
-        id: existing?.id ?? `stmt-${params.cardId}-${params.cycleKey}`,
+        id,
         cardId: params.cardId,
         cycleKey: params.cycleKey,
         cutoffDate: existing?.cutoffDate ?? params.cutoffDate,
@@ -1979,25 +2438,313 @@ export function useFinanceStore() {
         status: isPaid ? 'paid' : 'pending',
         ...(isPaid ? { paidAt: todayISO } : {}),
         ...(existing?.note ? { note: existing.note } : {}),
+        ...(mergedSnapshot ? { snapshot: mergedSnapshot } : {}),
       };
 
       const others = latestCardStatementsRef.current.filter(
         (s) => !(s.cardId === params.cardId && s.cycleKey === params.cycleKey)
       );
       commitLocalCardStatements([record, ...others]);
-      return record;
+      syncStatementToCloud(record);
+      return { statement: record, advancedMsiCount, settledMsiCount };
     },
-    [commitLocalCardStatements]
+    [commitLocalCardStatements, syncStatementToCloud, applyCyclePaidMsiAdvancement]
   );
 
   const deleteCardStatement = useCallback(
     (cardId: string, cycleKey: string) => {
+      const existing = latestCardStatementsRef.current.find(
+        (s) => s.cardId === cardId && s.cycleKey === cycleKey
+      );
       const next = latestCardStatementsRef.current.filter(
         (s) => !(s.cardId === cardId && s.cycleKey === cycleKey)
       );
       commitLocalCardStatements(next);
+
+      const currentUser = auth.currentUser;
+      if (!currentUser) return;
+      const targetDocId = cardStatementDocId(currentUser.uid, cardId, cycleKey);
+      void deleteDoc(doc(db, 'cardStatements', targetDocId)).catch((err) => {
+        console.warn('No se pudo eliminar el estado de cuenta en la nube', err);
+      });
+      if (existing && existing.id !== targetDocId) {
+        void deleteDoc(doc(db, 'cardStatements', existing.id)).catch(() => {});
+      }
     },
     [commitLocalCardStatements]
+  );
+
+  const convertTransactionToMsi = useCallback(
+    async (
+      txId: string,
+      config: { msiMonths: number; msiPaidMonths?: number; msiStartCycleKey?: string }
+    ): Promise<boolean> => {
+      const existing = latestTransactionsRef.current.find((t) => t.id === txId);
+      if (!existing || existing.type !== 'expense' || existing.paymentMethodId === 'debit') {
+        return false;
+      }
+
+      const cleanMonths = Math.min(
+        MSI_MAX_MONTHS,
+        Math.max(MSI_MIN_MONTHS, Math.round(config.msiMonths))
+      );
+      const cleanPaid =
+        typeof config.msiPaidMonths === 'number' && Number.isFinite(config.msiPaidMonths)
+          ? Math.min(cleanMonths, Math.max(0, Math.round(config.msiPaidMonths)))
+          : 0;
+      const cleanStart =
+        config.msiStartCycleKey && CYCLE_KEY_REGEX.test(config.msiStartCycleKey)
+          ? config.msiStartCycleKey
+          : undefined;
+      const settled = cleanPaid >= cleanMonths;
+
+      const updated: Transaction = {
+        ...existing,
+        isMsi: true,
+        msiMonths: cleanMonths,
+        msiPaidMonths: cleanPaid,
+        ...(cleanStart ? { msiStartCycleKey: cleanStart } : {}),
+        msiSettled: settled,
+      };
+
+      const nextTxs = latestTransactionsRef.current.map((t) => (t.id === txId ? updated : t));
+      latestTransactionsRef.current = nextTxs;
+      setState((prev) => ({ ...prev, transactions: nextTxs }));
+
+      const currentUser = auth.currentUser;
+      if (!currentUser) return true;
+      const { id: _ignored, ...rest } = updated;
+      try {
+        await setDoc(
+          doc(db, 'transactions', txId),
+          serializeTransactionForFirestore(currentUser.uid, rest)
+        );
+        return true;
+      } catch (err) {
+        console.warn('No se pudo diferir el gasto a MSI en la nube', err);
+        return false;
+      }
+    },
+    []
+  );
+
+  const advanceMsiInstallment = useCallback(
+    async (
+      txId: string,
+      currentPaidCount: number,
+      resolvedStartCycleKey?: string
+    ): Promise<{ ok: boolean; settled: boolean }> => {
+      const existing = latestTransactionsRef.current.find((t) => t.id === txId);
+      if (!existing || !existing.isMsi || !existing.msiMonths) {
+        return { ok: false, settled: false };
+      }
+
+      const totalMonths = Math.min(
+        MSI_MAX_MONTHS,
+        Math.max(MSI_MIN_MONTHS, Math.round(existing.msiMonths))
+      );
+      const basePaid =
+        typeof existing.msiPaidMonths === 'number' && Number.isFinite(existing.msiPaidMonths)
+          ? Math.max(existing.msiPaidMonths, currentPaidCount)
+          : currentPaidCount;
+      const nextPaid = Math.min(totalMonths, basePaid + 1);
+      const settled = nextPaid >= totalMonths;
+
+      const updated: Transaction = {
+        ...existing,
+        msiMonths: totalMonths,
+        msiPaidMonths: nextPaid,
+        ...(existing.msiStartCycleKey || resolvedStartCycleKey
+          ? { msiStartCycleKey: existing.msiStartCycleKey ?? resolvedStartCycleKey }
+          : {}),
+        msiSettled: settled,
+      };
+
+      const nextTxs = latestTransactionsRef.current.map((t) => (t.id === txId ? updated : t));
+      latestTransactionsRef.current = nextTxs;
+      setState((prev) => ({ ...prev, transactions: nextTxs }));
+
+      const currentUser = auth.currentUser;
+      if (!currentUser) return { ok: true, settled };
+      const { id: _ignored, ...rest } = updated;
+      try {
+        await setDoc(
+          doc(db, 'transactions', txId),
+          serializeTransactionForFirestore(currentUser.uid, rest)
+        );
+        return { ok: true, settled };
+      } catch (err) {
+        console.warn('No se pudo adelantar la cuota MSI en la nube', err);
+        return { ok: false, settled };
+      }
+    },
+    []
+  );
+
+  const liquidateMsiPlan = useCallback(async (txId: string): Promise<boolean> => {
+    const existing = latestTransactionsRef.current.find((t) => t.id === txId);
+    if (!existing || !existing.isMsi || !existing.msiMonths) return false;
+
+    const totalMonths = Math.min(
+      MSI_MAX_MONTHS,
+      Math.max(MSI_MIN_MONTHS, Math.round(existing.msiMonths))
+    );
+    const updated: Transaction = {
+      ...existing,
+      msiMonths: totalMonths,
+      msiPaidMonths: totalMonths,
+      msiSettled: true,
+    };
+
+    const nextTxs = latestTransactionsRef.current.map((t) => (t.id === txId ? updated : t));
+    latestTransactionsRef.current = nextTxs;
+    setState((prev) => ({ ...prev, transactions: nextTxs }));
+
+    const currentUser = auth.currentUser;
+    if (!currentUser) return true;
+    const { id: _ignored, ...rest } = updated;
+    try {
+      await setDoc(
+        doc(db, 'transactions', txId),
+        serializeTransactionForFirestore(currentUser.uid, rest)
+      );
+      return true;
+    } catch (err) {
+      console.warn('No se pudo liquidar el plan MSI en la nube', err);
+      return false;
+    }
+  }, []);
+
+  const upsertCardsWithStatements = useCallback(
+    async (payload: {
+      toCreate: CardUpsertCreateItem[];
+      toUpdate: CardUpsertUpdateItem[];
+    }): Promise<{ ok: boolean; created: number; updated: number; statementsSaved: number }> => {
+      if (payload.toCreate.length === 0 && payload.toUpdate.length === 0) {
+        return { ok: true, created: 0, updated: 0, statementsSaved: 0 };
+      }
+
+      const u = await ensureAuthenticatedUser();
+      if (!u) return { ok: false, created: 0, updated: 0, statementsSaved: 0 };
+
+      const now = new Date();
+      const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const batch = writeBatch(db);
+      const statementsToSave: CardStatement[] = [];
+      let created = 0;
+      let updated = 0;
+
+      // 1. Update matched existing cards (preserve visual design & never touch MSI plans)
+      for (const item of payload.toUpdate) {
+        const mergedCard: CreditCard = {
+          ...item.existingCard,
+          limit: Math.min(100000000, Math.max(1, Math.round(item.limit * 100) / 100)),
+          ...(item.cutoffDay !== undefined
+            ? { cutoffDay: Math.min(31, Math.max(1, Math.round(item.cutoffDay))) }
+            : {}),
+          ...(item.paymentDueDay !== undefined
+            ? { paymentDueDay: Math.min(31, Math.max(1, Math.round(item.paymentDueDay))) }
+            : {}),
+        };
+        const { id, ...rest } = mergedCard;
+        batch.set(doc(db, 'cards', id), serializeCardForFirestore(u.uid, rest));
+        updated += 1;
+
+        if (item.statementAmount !== undefined || item.statementStatus !== undefined) {
+          const { lastClosedCycleKey } = getCurrentAndLastClosedCycleKeys(mergedCard, now);
+          const dates = getBillingCycleDates(mergedCard, lastClosedCycleKey);
+          const existingStmt = latestCardStatementsRef.current.find(
+            (s) => s.cardId === mergedCard.id && s.cycleKey === lastClosedCycleKey
+          );
+          const amt =
+            item.statementAmount !== undefined
+              ? Math.min(100000000, Math.max(0, Math.round(item.statementAmount * 100) / 100))
+              : (existingStmt?.statementAmount ?? 0);
+          const status: CardStatementStatus =
+            item.statementStatus ?? (amt <= 0.005 ? 'paid' : 'pending');
+          const stmtId = cardStatementDocId(u.uid, mergedCard.id, lastClosedCycleKey);
+          const stmt: CardStatement = {
+            id: stmtId,
+            cardId: mergedCard.id,
+            cycleKey: lastClosedCycleKey,
+            cutoffDate: dates.cutoffISO,
+            dueDate: dates.dueISO,
+            statementAmount: amt,
+            mode: 'override',
+            paidAmount: status === 'paid' ? amt : (existingStmt?.paidAmount ?? 0),
+            status,
+            ...(status === 'paid' ? { paidAt: existingStmt?.paidAt ?? todayISO } : {}),
+            note: 'Importado desde hoja de cálculo',
+            ...(existingStmt?.snapshot ? { snapshot: existingStmt.snapshot } : {}),
+          };
+          statementsToSave.push(stmt);
+        }
+      }
+
+      // 2. Create brand new cards
+      for (const item of payload.toCreate) {
+        const newRef = doc(collection(db, 'cards'));
+        batch.set(newRef, serializeCardForFirestore(u.uid, item.card));
+        created += 1;
+
+        if (item.statementAmount !== undefined || item.statementStatus !== undefined) {
+          const newCard: CreditCard = { ...item.card, id: newRef.id };
+          const { lastClosedCycleKey } = getCurrentAndLastClosedCycleKeys(newCard, now);
+          const dates = getBillingCycleDates(newCard, lastClosedCycleKey);
+          const amt = Math.min(
+            100000000,
+            Math.max(0, Math.round((item.statementAmount ?? 0) * 100) / 100)
+          );
+          const status: CardStatementStatus =
+            item.statementStatus ?? (amt <= 0.005 ? 'paid' : 'pending');
+          const stmtId = cardStatementDocId(u.uid, newRef.id, lastClosedCycleKey);
+          const stmt: CardStatement = {
+            id: stmtId,
+            cardId: newRef.id,
+            cycleKey: lastClosedCycleKey,
+            cutoffDate: dates.cutoffISO,
+            dueDate: dates.dueISO,
+            statementAmount: amt,
+            mode: 'override',
+            paidAmount: status === 'paid' ? amt : 0,
+            status,
+            ...(status === 'paid' ? { paidAt: todayISO } : {}),
+            note: 'Importado desde hoja de cálculo',
+          };
+          statementsToSave.push(stmt);
+        }
+      }
+
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, 'cards/upsert');
+      }
+
+      if (statementsToSave.length > 0) {
+        const updatedKeys = new Set(statementsToSave.map((s) => `${s.cardId}::${s.cycleKey}`));
+        const kept = latestCardStatementsRef.current.filter(
+          (s) => !updatedKeys.has(`${s.cardId}::${s.cycleKey}`)
+        );
+        commitLocalCardStatements([...statementsToSave, ...kept]);
+
+        try {
+          const stmtBatch = writeBatch(db);
+          for (const stmt of statementsToSave) {
+            stmtBatch.set(
+              doc(db, 'cardStatements', stmt.id),
+              serializeCardStatementForFirestore(u.uid, stmt)
+            );
+          }
+          await stmtBatch.commit();
+        } catch (stmtErr) {
+          console.warn('No se pudieron sincronizar los estados de cuenta importados en la nube', stmtErr);
+        }
+      }
+
+      return { ok: true, created, updated, statementsSaved: statementsToSave.length };
+    },
+    [ensureAuthenticatedUser, commitLocalCardStatements]
   );
 
   const importState = useCallback(
@@ -2036,10 +2783,14 @@ export function useFinanceStore() {
     updateTransaction,
     deleteTransaction,
     restoreTransaction,
+    convertTransactionToMsi,
+    advanceMsiInstallment,
+    liquidateMsiPlan,
     addCard,
     addCardsBulk,
     updateCard,
     deleteCard,
+    upsertCardsWithStatements,
     addSubscription,
     updateSubscription,
     deleteSubscription,

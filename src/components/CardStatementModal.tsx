@@ -3,9 +3,11 @@ import { useEffect, useId, useMemo, useState, type FormEvent } from 'react';
 import type {
   CardStatement,
   CardStatementMode,
+  CardStatementSnapshot,
   CardStatementStatus,
   CreditCard,
 } from '../types/finance';
+import type { CycleMsiAdvanceTarget } from '../store/useFinanceStore';
 import {
   formatCycleDateShort,
   getSelectableCyclesForCard,
@@ -32,6 +34,8 @@ interface CardStatementModalProps {
     status: CardStatementStatus;
     paidAmount?: number;
     note?: string;
+    snapshot?: Omit<CardStatementSnapshot, 'msiIdsAdvanced'>;
+    msiPlansInCycle?: CycleMsiAdvanceTarget[];
   }) => void;
   onDeleteStatement?: (cardId: string, cycleKey: string) => void;
 }
@@ -139,6 +143,21 @@ export function CardStatementModal({
       status,
       paidAmount: status === 'paid' ? effectiveTotal : (existingStatement?.paidAmount ?? 0),
       note: note.trim() || undefined,
+      ...(selectedCycleSummary
+        ? {
+            snapshot: {
+              trackedExpenses: selectedCycleSummary.trackedPureExpenses,
+              trackedServices: selectedCycleSummary.linkedServicesTotal,
+              trackedMsi: selectedCycleSummary.trackedMsiDue,
+            },
+            msiPlansInCycle: selectedCycleSummary.msiInstallments.map((m) => ({
+              txId: m.transaction.id,
+              currentPaidCount: m.paidCount,
+              installmentNumber: m.installmentNumber,
+              startCycleKey: m.startCycleKey,
+            })),
+          }
+        : {}),
     });
     onClose();
   };
@@ -278,13 +297,13 @@ export function CardStatementModal({
           </div>
         </div>
 
-        {/* Modo de cálculo (evitar duplicar gastos) */}
+        {/* Cómo aplicar este monto */}
         <fieldset className="space-y-2 border-0 p-0 m-0">
           <legend
             className="text-[12px] font-semibold uppercase tracking-[0.04em] mb-1.5"
             style={{ color: 'var(--text-secondary)' }}
           >
-            Modo de cálculo
+            Cómo aplicar este monto
           </legend>
 
           <button
@@ -309,11 +328,11 @@ export function CardStatementModal({
             />
             <div className="min-w-0 flex-1">
               <p className="text-[13.5px] font-semibold leading-snug">
-                Usar como saldo exacto del corte
+                Usar como monto oficial del corte
               </p>
               <p className="text-[11.5px] mt-0.5 leading-snug" style={{ color: 'var(--text-secondary)' }}>
-                Toma este monto como la verdad oficial del banco sin duplicar los gastos ya
-                capturados en el ciclo.
+                Toma esta cifra como la verdad oficial del banco sin duplicar los gastos ya
+                capturados en el periodo.
               </p>
             </div>
           </button>
@@ -337,7 +356,7 @@ export function CardStatementModal({
             />
             <div className="min-w-0 flex-1">
               <p className="text-[13.5px] font-semibold leading-snug">
-                Sumar a los gastos ya capturados
+                Sumar como ajuste adicional
               </p>
               <p className="text-[11.5px] mt-0.5 leading-snug" style={{ color: 'var(--text-secondary)' }}>
                 Agrega este importe encima de los{' '}

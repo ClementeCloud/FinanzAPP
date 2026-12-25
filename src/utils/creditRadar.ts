@@ -160,21 +160,45 @@ export function getActiveMsiForMonth(
 
   for (const tx of transactions) {
     if (tx.type !== 'expense' || !tx.isMsi || !tx.msiMonths || tx.msiMonths < 2) continue;
-    const txDate = parseISODate(tx.date);
-    const monthDiff = (targetY - txDate.getFullYear()) * 12 + (targetM - (txDate.getMonth() + 1));
+    if (tx.msiSettled === true) continue;
+    const totalMonths = Math.min(48, Math.max(2, Math.round(tx.msiMonths)));
+    const paidCount =
+      typeof tx.msiPaidMonths === 'number' && Number.isFinite(tx.msiPaidMonths)
+        ? Math.min(totalMonths, Math.max(0, Math.round(tx.msiPaidMonths)))
+        : null;
+    if (paidCount !== null && paidCount >= totalMonths) continue;
 
-    if (monthDiff >= 0 && monthDiff < tx.msiMonths) {
-      const monthlyAmount = tx.amount / tx.msiMonths;
-      const currentInstallment = monthDiff + 1;
-      const remainingInstallments = tx.msiMonths - monthDiff;
+    let monthDiff: number;
+    if (tx.msiStartCycleKey && /^[0-9]{4}-(0[1-9]|1[0-2])$/.test(tx.msiStartCycleKey)) {
+      const [sy, sm] = tx.msiStartCycleKey.split('-').map(Number);
+      monthDiff = (targetY - sy) * 12 + (targetM - sm);
+    } else {
+      const txDate = parseISODate(tx.date);
+      monthDiff = (targetY - txDate.getFullYear()) * 12 + (targetM - (txDate.getMonth() + 1));
+    }
+
+    const currentInstallment = monthDiff + 1;
+    if (monthDiff >= 0 && monthDiff < totalMonths) {
+      if (paidCount !== null && currentInstallment <= paidCount) continue;
+      const base = Math.floor((tx.amount / totalMonths) * 100) / 100;
+      const monthlyAmount =
+        currentInstallment >= totalMonths
+          ? Math.round((tx.amount - base * (totalMonths - 1)) * 100) / 100
+          : base;
+      const effectivePaid = paidCount ?? monthDiff;
+      const remainingInstallments = Math.max(0, totalMonths - effectivePaid);
+      const remainingBalance =
+        Math.round(
+          (tx.amount - base * Math.min(effectivePaid, totalMonths - 1)) * 100
+        ) / 100;
       items.push({
         transaction: tx,
         card: cardMap.get(tx.paymentMethodId),
         monthlyAmount,
         currentInstallment,
-        totalInstallments: tx.msiMonths,
+        totalInstallments: totalMonths,
         remainingInstallments,
-        remainingBalance: monthlyAmount * remainingInstallments,
+        remainingBalance: Math.max(0, remainingBalance),
       });
     }
   }

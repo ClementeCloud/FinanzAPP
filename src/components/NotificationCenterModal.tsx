@@ -1,6 +1,6 @@
 import {
+  Bell,
   BellOff,
-  CalendarPlus,
   ChevronRight,
   Clock,
   CreditCard as CardIcon,
@@ -10,12 +10,12 @@ import {
 } from 'lucide-react';
 import { resolveCardTemplate } from '../data/bankTemplates';
 import type { PriceIncreaseAlert } from '../lib/catalogSync';
-import { formatCycleDateShort, type RecentSubscriptionCharge } from '../utils/cardBilling';
-import type {
-  CardRadarMetrics,
-  ExpiringTrialItem,
-  UpcomingSubscriptionCharge,
-} from '../utils/creditRadar';
+import {
+  formatCycleDateShort,
+  type CardBankingSummary,
+  type RecentSubscriptionCharge,
+} from '../utils/cardBilling';
+import type { ExpiringTrialItem, UpcomingSubscriptionCharge } from '../utils/creditRadar';
 import { BottomSheetDialog } from './BottomSheetDialog';
 import { BrandLogo } from './BrandLogo';
 import { Money } from './Money';
@@ -28,14 +28,14 @@ interface NotificationCenterModalProps {
   recentCharges?: RecentSubscriptionCharge[];
   upcomingSubs: UpcomingSubscriptionCharge[];
   expiringTrials: ExpiringTrialItem[];
-  upcomingCardDues: CardRadarMetrics[];
+  upcomingCardDues: CardBankingSummary[];
   privacyMode: boolean;
   onAcceptNewPrice: (alert: PriceIncreaseAlert) => void;
   onKeepCurrentPrice: (alert: PriceIncreaseAlert) => void;
   onMarkForCancel: (alert: PriceIncreaseAlert) => void;
   onSelectSubscription: (subscriptionId: string) => void;
   onSelectCard: (cardId: string) => void;
-  onExportAllCalendar: () => void;
+  onOpenReminders: () => void;
 }
 
 export function NotificationCenterModal({
@@ -52,7 +52,7 @@ export function NotificationCenterModal({
   onMarkForCancel,
   onSelectSubscription,
   onSelectCard,
-  onExportAllCalendar,
+  onOpenReminders,
 }: NotificationCenterModalProps) {
   const totalCount =
     priceAlerts.length +
@@ -223,7 +223,7 @@ export function NotificationCenterModal({
             </section>
           )}
 
-          {/* (c) Upcoming Card Payment Due Dates */}
+          {/* (c) Upcoming Card Payment Due Dates (Single Source of Truth from cardBilling) */}
           {upcomingCardDues.length > 0 && (
             <section className="space-y-2">
               <h2
@@ -236,12 +236,15 @@ export function NotificationCenterModal({
               <ul className="surface-elevated rounded-[18px] overflow-hidden hairline-list">
                 {upcomingCardDues.map((item) => {
                   const tpl = resolveCardTemplate(item.card.bankTemplateId, item.card.bank);
+                  const days = item.lastClosedCycle.daysUntilDue;
                   const dayLabel =
-                    item.daysUntilPayment === 0
-                      ? 'Vence hoy'
-                      : item.daysUntilPayment === 1
-                        ? 'Vence mañana'
-                        : `En ${item.daysUntilPayment} días`;
+                    days < 0
+                      ? `Venció hace ${Math.abs(days)}d`
+                      : days === 0
+                        ? 'Vence hoy'
+                        : days === 1
+                          ? 'Vence mañana'
+                          : `En ${days} días`;
                   return (
                     <li key={item.card.id}>
                       <button
@@ -264,21 +267,20 @@ export function NotificationCenterModal({
                               <span
                                 className="font-semibold"
                                 style={{
-                                  color:
-                                    item.daysUntilPayment <= 2 ? 'var(--danger)' : 'var(--warning)',
+                                  color: days <= 2 ? 'var(--danger)' : 'var(--warning)',
                                 }}
                               >
                                 {dayLabel}
                               </span>
                               {' · '}
-                              {item.card.bank}
+                              Límite {formatCycleDateShort(item.lastClosedCycle.dates.dueDate)}
                             </p>
                           </div>
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
                           <Money
-                            amount={item.totalDueThisMonth}
+                            amount={item.lastClosedCycle.remainingToPay}
                             privacyMode={privacyMode}
                             className="text-[13.5px] font-bold tabular-nums"
                           />
@@ -350,18 +352,25 @@ export function NotificationCenterModal({
               </ul>
             </section>
           )}
-
-          {/* Single Clean Bottom Action: Export All Notices to Calendar (.ics) */}
-          <button
-            type="button"
-            onClick={onExportAllCalendar}
-            className="btn-secondary w-full"
-          >
-            <CalendarPlus size={16} style={{ color: 'var(--accent)' }} />
-            Exportar avisos al Calendario (.ics)
-          </button>
         </div>
       )}
+
+      {/* Discreet link to Reminders section (no duplicate Calendar export button) */}
+      <div className="pt-4 mt-2 text-center" style={{ borderTop: '1px solid var(--border-hairline)' }}>
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            window.setTimeout(() => onOpenReminders(), 180);
+          }}
+          className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold py-1.5 px-3 rounded-full cursor-pointer active:opacity-70"
+          style={{ color: 'var(--accent)' }}
+        >
+          <Bell size={13.5} />
+          Configurar recordatorios y calendario
+          <ChevronRight size={14} />
+        </button>
+      </div>
     </BottomSheetDialog>
   );
 }

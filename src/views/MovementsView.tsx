@@ -13,7 +13,7 @@ import { ActionSheetDialog } from '../components/ActionSheetDialog';
 import { BottomSheetDialog } from '../components/BottomSheetDialog';
 import { CategoryIcon } from '../components/CategoryIcon';
 import { Money } from '../components/Money';
-import { SwipeableBudgetCard } from '../components/SwipeableBudgetCard';
+import { SwipeableTransactionRow } from '../components/SwipeableTransactionRow';
 import {
   EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
@@ -23,6 +23,7 @@ import {
   type Transaction,
   type TransactionType,
 } from '../types/finance';
+import { getMsiInstallmentAmount } from '../utils/cardBilling';
 import {
   formatMonthLabel,
   formatRelativeDayHeader,
@@ -36,6 +37,7 @@ interface MovementsViewProps {
   customCategories?: CustomCategoryItem[];
   privacyMode: boolean;
   onEditTransaction: (tx: Transaction) => void;
+  onDeferTransactionToMsi: (tx: Transaction) => void;
   onDeleteTransaction: (id: string) => void;
   onOpenImport: () => void;
 }
@@ -46,6 +48,7 @@ export function MovementsView({
   customCategories = [],
   privacyMode,
   onEditTransaction,
+  onDeferTransactionToMsi,
   onDeleteTransaction,
   onOpenImport,
 }: MovementsViewProps) {
@@ -408,11 +411,18 @@ export function MovementsView({
                   const card =
                     tx.paymentMethodId !== 'debit' ? cardMap.get(tx.paymentMethodId) : undefined;
                   const isIncome = tx.type === 'income';
+                  const canDeferToMsi =
+                    tx.type === 'expense' &&
+                    tx.paymentMethodId !== 'debit' &&
+                    Boolean(card) &&
+                    !tx.isMsi;
+                  const msiMonthly =
+                    tx.isMsi && tx.msiMonths
+                      ? getMsiInstallmentAmount(tx.amount, tx.msiMonths, 1)
+                      : 0;
                   return (
                     <li key={tx.id}>
-                      <SwipeableBudgetCard
-                        variant="row"
-                        entityLabel="movimiento"
+                      <SwipeableTransactionRow
                         ariaLabel={tx.description}
                         open={openSwipeId === tx.id}
                         onOpen={() => setOpenSwipeId(tx.id)}
@@ -420,6 +430,8 @@ export function MovementsView({
                           setOpenSwipeId((curr) => (curr === tx.id ? null : curr))
                         }
                         onTap={() => onEditTransaction(tx)}
+                        canDeferToMsi={canDeferToMsi}
+                        onDeferToMsi={() => onDeferTransactionToMsi(tx)}
                         onDelete={() => {
                           setOpenSwipeId((curr) => (curr === tx.id ? null : curr));
                           onDeleteTransaction(tx.id);
@@ -442,12 +454,14 @@ export function MovementsView({
                                 <span
                                   className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-md shrink-0"
                                   style={{
-                                    backgroundColor: 'var(--accent-soft)',
-                                    color: 'var(--accent)',
+                                    backgroundColor: tx.msiSettled
+                                      ? 'var(--positive-soft)'
+                                      : 'var(--accent-soft)',
+                                    color: tx.msiSettled ? 'var(--positive)' : 'var(--accent)',
                                   }}
                                 >
                                   <Layers size={10} />
-                                  {tx.msiMonths} MSI
+                                  {tx.msiSettled ? 'MSI liquidado' : `${tx.msiMonths} MSI`}
                                 </span>
                               )}
                             </div>
@@ -465,21 +479,18 @@ export function MovementsView({
                                 showSign
                               />
                             </p>
-                            {tx.isMsi && tx.msiMonths && (
+                            {tx.isMsi && tx.msiMonths && !tx.msiSettled && (
                               <p
                                 className="text-[11px] tabular-nums"
                                 style={{ color: 'var(--text-tertiary)' }}
                               >
-                                <Money
-                                  amount={tx.amount / tx.msiMonths}
-                                  privacyMode={privacyMode}
-                                />
+                                <Money amount={msiMonthly} privacyMode={privacyMode} />
                                 /mes
                               </p>
                             )}
                           </div>
                         </div>
-                      </SwipeableBudgetCard>
+                      </SwipeableTransactionRow>
                     </li>
                   );
                 })}

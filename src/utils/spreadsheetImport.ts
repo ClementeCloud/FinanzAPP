@@ -1,15 +1,18 @@
 import * as XLSX from 'xlsx';
 import { resolveCardTemplate } from '../data/bankTemplates';
+import type { CardUpsertCreateItem, CardUpsertUpdateItem } from '../store/useFinanceStore';
 import {
   EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
   type CardNetwork,
+  type CardStatementStatus,
   type Category,
   type CreditCard,
   type CustomCategoryItem,
   type Transaction,
   type TransactionType,
 } from '../types/finance';
+import type { CardBankingSummary } from './cardBilling';
 import { toISODate } from './format';
 
 export interface ParsedSheet {
@@ -40,10 +43,19 @@ export interface CardColumnMapping {
   name: string;
   bank: string;
   limit: string;
+  balance: string;
   cutoffDay: string;
   paymentDueDay: string;
+  status: string;
   last4: string;
   network: string;
+}
+
+export interface CardUpsertBuildResult {
+  toCreate: CardUpsertCreateItem[];
+  toUpdate: CardUpsertUpdateItem[];
+  warnings: string[];
+  skippedInvalid: number;
 }
 
 export const PRIVATE_SHEET_MESSAGE =
@@ -67,7 +79,6 @@ export function parseGoogleSheetsExportUrl(rawUrl: string): string | null {
     const url = new URL(trimmed);
     if (!/(^|\.)docs\.google\.com$/i.test(url.hostname)) return null;
 
-    // Supports /spreadsheets/d/<ID>/... or /spreadsheets/u/0/d/<ID>/...
     const match = url.pathname.match(/\/spreadsheets\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]+)/);
     if (!match) return null;
     const sheetId = match[1];
@@ -88,6 +99,8 @@ function normalizeHeader(h: string): string {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
 }
 
@@ -124,12 +137,15 @@ const KNOWN_HEADER_KEYWORDS = [
   'vencimiento',
   'digitos',
   'nombre',
+  'saldo',
+  'estado',
+  'estatus',
+  'disponible',
 ];
 
 function stringifyCell(cell: unknown): string {
   if (cell === null || cell === undefined) return '';
   if (cell instanceof Date && !Number.isNaN(cell.getTime())) {
-    // SheetJS cellDates produces JS Dates; extract calendar YYYY-MM-DD safely
     const y = cell.getFullYear();
     const m = String(cell.getMonth() + 1).padStart(2, '0');
     const d = String(cell.getDate()).padStart(2, '0');
@@ -140,10 +156,10 @@ function stringifyCell(cell: unknown): string {
 
 /**
  * Automatically locates the real table header row, skipping blank rows or loose
- * title rows (e.g. "Control de Gastos 2026") above the table.
+ * title rows (e.g. "Control de Gastos 2026" or dashboard KPI headers) above the table.
  */
 export function detectHeaderRowIndex(rawMatrix: string[][]): number {
-  const maxInspect = Math.min(rawMatrix.length, 15);
+  const maxInspect = Math.min(rawMatrix.length, 20);
   let bestIdx = 0;
   let bestScore = -1;
 
@@ -165,7 +181,6 @@ export function detectHeaderRowIndex(rawMatrix: string[][]): number {
       }
     }
 
-    // Strongly favor rows with >= 2 non-empty cells and financial header keywords
     const multiColBonus = nonEmpty.length >= 2 ? 3 : -4;
     const score = keywordHits * 10 + textCells * 2 + multiColBonus - i * 0.15;
     if (score > bestScore) {
@@ -188,7 +203,6 @@ export function rebuildSheetWithHeaderRow(
   const safeHeaderIdx = Math.max(0, Math.min(headerRowIndex, Math.max(0, rawMatrix.length - 1)));
   const headerRow = rawMatrix[safeHeaderIdx] ?? [];
 
-  // Determine widest column count across header + data rows so no trailing cells are dropped
   let maxCols = headerRow.length;
   for (let i = safeHeaderIdx + 1; i < rawMatrix.length; i++) {
     if (rawMatrix[i].length > maxCols) maxCols = rawMatrix[i].length;
@@ -287,13 +301,17 @@ export function parseCsvText(csvText: string, fileName: string): ParsedWorkbook 
   return extractWorkbookSheets(wb, fileName);
 }
 
-function pickHeader(headers: string[], keywords: string[]): string {
+function pickHeader(headers: string[], keywords: string[], exclude: string[] = []): string {
+  const isExcluded = (h: string) => {
+    const norm = normalizeHeader(h);
+    return exclude.some((ex) => norm.includes(ex));
+  };
   for (const kw of keywords) {
-    const exact = headers.find((h) => normalizeHeader(h) === kw);
+    const exact = headers.find((h) => !isExcluded(h) && normalizeHeader(h) === kw);
     if (exact) return exact;
   }
   for (const kw of keywords) {
-    const partial = headers.find((h) => normalizeHeader(h).includes(kw));
+    const partial = headers.find((h) => !isExcluded(h) && normalizeHeader(h).includes(kw));
     if (partial) return partial;
   }
   return '';
@@ -311,7 +329,11 @@ export function autoDetectTransactionMapping(headers: string[]): TransactionColu
       'merchant',
       'nombre',
     ]),
-    amount: pickHeader(headers, ['monto', 'importe', 'cantidad', 'total', 'amount', 'cargo', 'precio']),
+    amount: pickHeader(
+      headers,
+      ['monto', 'importe', 'cantidad', 'total', 'amount', 'cargo', 'precio'],
+      ['disponible']
+    ),
     category: pickHeader(headers, ['categoria', 'rubro', 'category', 'grupo']),
     type: pickHeader(headers, ['tipo', 'type', 'movimiento']),
     paymentMethod: pickHeader(headers, ['tarjeta', 'metodo', 'cuenta', 'pago', 'card', 'payment']),
@@ -319,22 +341,126 @@ export function autoDetectTransactionMapping(headers: string[]): TransactionColu
 }
 
 export function autoDetectCardMapping(headers: string[]): CardColumnMapping {
+  // Explicitly ignore derived columns like "Disponible" and utilization percentages
+  const ignoreDerived = ['disponible', 'available', 'porcentaje', 'uso'];
   return {
-    name: pickHeader(headers, ['nombre', 'tarjeta', 'name', 'card', 'producto']),
-    bank: pickHeader(headers, ['banco', 'institucion', 'emisor', 'bank']),
-    limit: pickHeader(headers, ['limite', 'linea', 'credito', 'limit']),
-    cutoffDay: pickHeader(headers, ['corte', 'dia de corte', 'cutoff']),
-    paymentDueDay: pickHeader(headers, ['pago', 'limite de pago', 'vencimiento', 'due']),
-    last4: pickHeader(headers, ['digitos', 'ultimos 4', 'terminacion', 'last4']),
-    network: pickHeader(headers, ['red', 'marca', 'network']),
+    name: pickHeader(headers, ['tarjeta', 'nombre', 'producto', 'name', 'card'], ignoreDerived),
+    bank: pickHeader(headers, ['banco', 'institucion', 'emisor', 'bank'], ignoreDerived),
+    limit: pickHeader(
+      headers,
+      ['limite', 'linea de credito', 'linea', 'credito', 'limit'],
+      [...ignoreDerived, 'pago', 'fecha']
+    ),
+    balance: pickHeader(
+      headers,
+      ['saldo actual', 'saldo al corte', 'saldo', 'deuda', 'por pagar', 'adeudo', 'balance'],
+      ignoreDerived
+    ),
+    cutoffDay: pickHeader(
+      headers,
+      ['dia corte', 'dia de corte', 'fecha de corte', 'corte', 'cutoff'],
+      ignoreDerived
+    ),
+    paymentDueDay: pickHeader(
+      headers,
+      ['dia pago', 'dia de pago', 'limite de pago', 'fecha limite', 'fecha de pago', 'vencimiento', 'due', 'pago'],
+      [...ignoreDerived, 'saldo', 'estado']
+    ),
+    status: pickHeader(headers, ['estado', 'estatus', 'status', 'situacion'], ignoreDerived),
+    last4: pickHeader(headers, ['digitos', 'ultimos 4', 'terminacion', 'last4'], ignoreDerived),
+    network: pickHeader(headers, ['red', 'marca', 'network'], ignoreDerived),
   };
+}
+
+/**
+ * Generates and downloads the official single-sheet simple Excel template
+ * (`Money_Tarjetas_Simple.xlsx`) preloaded with the user's current cards (or 2 examples)
+ * and a dynamic Excel formula in column H (`Disponible`).
+ */
+export function downloadSimpleCardsTemplate(
+  existingCards: CreditCard[],
+  bankingSummaries: CardBankingSummary[] = []
+): void {
+  const bankingById = new Map(bankingSummaries.map((b) => [b.card.id, b]));
+
+  const headers = [
+    'Banco',
+    'Tarjeta',
+    'Limite',
+    'Saldo_Actual',
+    'Dia_Corte',
+    'Dia_Pago',
+    'Estado',
+    'Disponible',
+  ];
+
+  const dataRows: (string | number)[][] =
+    existingCards.length > 0
+      ? existingCards.map((card) => {
+          const summary = bankingById.get(card.id);
+          const closed = summary?.lastClosedCycle;
+          const balance = closed
+            ? closed.status === 'pending'
+              ? closed.remainingToPay
+              : closed.cycleAmount
+            : 0;
+          const status =
+            !closed || closed.status === 'paid' || closed.status === 'empty'
+              ? 'Pagado'
+              : 'Pendiente';
+          return [
+            card.bank,
+            card.name,
+            card.limit,
+            Math.round(balance * 100) / 100,
+            card.cutoffDay,
+            card.paymentDueDay,
+            status,
+            '',
+          ];
+        })
+      : [
+          ['BBVA', 'BBVA Azul', 35000, 4200, 15, 5, 'Pendiente', ''],
+          ['Nu', 'Nu Morada', 20000, 0, 12, 22, 'Pagado', ''],
+        ];
+
+  // Add 5 blank helper rows with the formula ready for additional cards
+  const totalRows = dataRows.length + 5;
+  const aoa: (string | number)[][] = [headers, ...dataRows];
+  for (let i = 0; i < 5; i++) {
+    aoa.push(['', '', '', '', '', '', '', '']);
+  }
+
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+
+  for (let r = 2; r <= totalRows + 1; r++) {
+    const formula = `IF(B${r}="","",MAX(0,N(C${r})-IF(G${r}="Pagado",0,N(D${r}))))`;
+    ws[`H${r}`] = { t: 'n', f: formula, z: '$#,##0.00' };
+    if (ws[`C${r}`] && typeof ws[`C${r}`].v === 'number') ws[`C${r}`].z = '$#,##0.00';
+    if (ws[`D${r}`] && typeof ws[`D${r}`].v === 'number') ws[`D${r}`].z = '$#,##0.00';
+  }
+
+  ws['!cols'] = [
+    { wch: 16 }, // Banco
+    { wch: 22 }, // Tarjeta
+    { wch: 14 }, // Limite
+    { wch: 15 }, // Saldo_Actual
+    { wch: 11 }, // Dia_Corte
+    { wch: 11 }, // Dia_Pago
+    { wch: 13 }, // Estado
+    { wch: 15 }, // Disponible
+  ];
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Tarjetas');
+  XLSX.writeFile(wb, 'Money_Tarjetas_Simple.xlsx');
 }
 
 /**
  * Cleans currency symbols ($, MXN, USD), spaces, and thousands commas before parsing.
  * Supports "$1,500.00", "MXN 2,450.5", "(350.00)", and European "1.500,00".
  */
-export function parseFlexibleAmount(raw: string): number | null {
+export function parseFlexibleAmountAllowZero(raw: string): number | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
@@ -343,19 +469,15 @@ export function parseFlexibleAmount(raw: string): number | null {
     .replace(/[()]/g, '')
     .replace(/MXN|USD|EUR|MN|\$|€|£|\u00A0|\s/gi, '');
 
-  // If both '.' and ',' exist, determine which is the decimal separator by last position
   const lastComma = cleaned.lastIndexOf(',');
   const lastDot = cleaned.lastIndexOf('.');
   if (lastComma !== -1 && lastDot !== -1) {
     if (lastComma > lastDot) {
-      // European format: 1.500,50
       cleaned = cleaned.replace(/\./g, '').replace(',', '.');
     } else {
-      // MX / US format: 1,500.50
       cleaned = cleaned.replace(/,/g, '');
     }
   } else if (lastComma !== -1) {
-    // Only commas: thousands separator if followed by 3 digits (e.g. 1,500 or 1,500,000)
     if (/^-?\d{1,3}(,\d{3})+$/.test(cleaned)) {
       cleaned = cleaned.replace(/,/g, '');
     } else {
@@ -364,16 +486,22 @@ export function parseFlexibleAmount(raw: string): number | null {
   }
 
   cleaned = cleaned.replace(/[^0-9.-]/g, '');
+  if (!cleaned || cleaned === '-' || cleaned === '.') return null;
   const val = Number.parseFloat(cleaned);
-  if (!Number.isFinite(val) || val === 0) return null;
+  if (!Number.isFinite(val)) return null;
   return isNegativeAccounting ? -Math.abs(val) : val;
+}
+
+export function parseFlexibleAmount(raw: string): number | null {
+  const val = parseFlexibleAmountAllowZero(raw);
+  if (val === null || val === 0) return null;
+  return val;
 }
 
 export function parseFlexibleDate(raw: string): string {
   const trimmed = raw.trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
 
-  // YYYY/MM/DD
   const ymd = trimmed.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/);
   if (ymd) {
     const y = Number.parseInt(ymd[1], 10);
@@ -384,7 +512,6 @@ export function parseFlexibleDate(raw: string): string {
     }
   }
 
-  // DD/MM/YYYY or DD-MM-YYYY (Mexican standard; swaps if second part > 12)
   const dmy = trimmed.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
   if (dmy) {
     let first = Number.parseInt(dmy[1], 10);
@@ -392,7 +519,6 @@ export function parseFlexibleDate(raw: string): string {
     let y = Number.parseInt(dmy[3], 10);
     if (y < 100) y += 2000;
     if (second > 12 && first <= 12) {
-      // US MM/DD/YYYY detected
       const tmp = first;
       first = second;
       second = tmp;
@@ -402,7 +528,6 @@ export function parseFlexibleDate(raw: string): string {
     }
   }
 
-  // Excel serial number
   if (/^\d{5}(\.\d+)?$/.test(trimmed)) {
     const serial = Number.parseFloat(trimmed);
     const utcMs = Math.round((serial - 25569) * 86400 * 1000);
@@ -415,6 +540,165 @@ export function parseFlexibleDate(raw: string): string {
   const parsed = new Date(trimmed);
   if (!Number.isNaN(parsed.getTime())) return toISODate(parsed);
   return toISODate(new Date());
+}
+
+/**
+ * Extracts a calendar day-of-month (1..31) from integers ("8"), text ("Día 8", "8 dic"),
+ * or ISO/DMY dates ("2026-12-08", "08/12/2026"). Returns undefined if blank/unparseable.
+ */
+function parseFlexibleDayOfMonth(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || /^[-–—n/a]+$/i.test(trimmed)) return undefined;
+
+  if (/^\d{1,2}$/.test(trimmed)) {
+    const n = Number.parseInt(trimmed, 10);
+    return n >= 1 && n <= 31 ? n : undefined;
+  }
+
+  const iso = trimmed.match(/^\d{4}-(\d{1,2})-(\d{1,2})$/);
+  if (iso) {
+    const d = Number.parseInt(iso[2], 10);
+    return d >= 1 && d <= 31 ? d : undefined;
+  }
+
+  const dmy = trimmed.match(/^(\d{1,2})[/-]\d{1,2}[/-]\d{2,4}$/);
+  if (dmy) {
+    const d = Number.parseInt(dmy[1], 10);
+    return d >= 1 && d <= 31 ? d : undefined;
+  }
+
+  const firstNum = trimmed.match(/\b(\d{1,2})\b/);
+  if (firstNum) {
+    const n = Number.parseInt(firstNum[1], 10);
+    return n >= 1 && n <= 31 ? n : undefined;
+  }
+
+  return undefined;
+}
+
+function parseStatementStatusCell(raw: string): CardStatementStatus | undefined {
+  const norm = normalizeHeader(raw);
+  if (!norm) return undefined;
+  if (
+    norm.includes('pagad') ||
+    norm.includes('liquid') ||
+    norm.includes('corriente') ||
+    norm.includes('saldad') ||
+    norm === 'paid' ||
+    norm === 'ok'
+  ) {
+    return 'paid';
+  }
+  if (
+    norm.includes('pendient') ||
+    norm.includes('por pagar') ||
+    norm.includes('vencid') ||
+    norm.includes('adeud') ||
+    norm === 'pending'
+  ) {
+    return 'pending';
+  }
+  return undefined;
+}
+
+const CARD_ALIAS_CANONICAL: { match: RegExp; canonicalName: string; canonicalBank?: string }[] = [
+  { match: /^(nu bank|nubank|nu mexico|nu morada|tarjeta nu)$/i, canonicalName: 'Nu Morada', canonicalBank: 'Nu' },
+  {
+    match: /^(azul rayados visa|bbva azul rayados|rayados visa|bbva rayados|azul rayados)$/i,
+    canonicalName: 'BBVA Rayados',
+    canonicalBank: 'BBVA',
+  },
+  {
+    match: /^(tarjeta de credito open|openbank|open bank|open credit|tarjeta open)$/i,
+    canonicalName: 'OpenBank',
+    canonicalBank: 'OpenBank',
+  },
+  {
+    match: /^(mercadopago|mercado pago|tarjeta mercado pago|mp)$/i,
+    canonicalName: 'Mercado Pago',
+    canonicalBank: 'Mercado Pago',
+  },
+];
+
+function canonicalizeCardIdentity(rawName: string, rawBank: string): {
+  displayName: string;
+  displayBank: string;
+  canonicalKey: string;
+} {
+  const normName = normalizeHeader(rawName);
+  const normFull = normalizeHeader(`${rawBank} ${rawName}`);
+  for (const entry of CARD_ALIAS_CANONICAL) {
+    if (entry.match.test(normName) || entry.match.test(normFull)) {
+      return {
+        displayName: entry.canonicalName,
+        displayBank: rawBank.trim() || entry.canonicalBank || entry.canonicalName,
+        canonicalKey: normalizeHeader(entry.canonicalName),
+      };
+    }
+  }
+  return {
+    displayName: rawName.trim().slice(0, 50),
+    displayBank: (rawBank.trim() || rawName.trim()).slice(0, 50),
+    canonicalKey: normName,
+  };
+}
+
+function isSummaryOrTotalRow(name: string, bank: string): boolean {
+  const combined = normalizeHeader(`${bank} ${name}`);
+  return (
+    combined.startsWith('total') ||
+    combined.includes('total general') ||
+    combined.includes('subtotal') ||
+    combined === 'suma' ||
+    combined === 'resumen'
+  );
+}
+
+function findMatchingExistingCard(
+  existingCards: CreditCard[],
+  canonicalKey: string,
+  normBank: string,
+  last4?: string
+): CreditCard | null {
+  if (last4) {
+    const byLast4 = existingCards.find((c) => c.last4 && c.last4 === last4);
+    if (byLast4) return byLast4;
+  }
+
+  // Exact alias/canonical match first
+  for (const card of existingCards) {
+    const existingCanon = canonicalizeCardIdentity(card.name, card.bank).canonicalKey;
+    const existingNameNorm = normalizeHeader(card.name);
+    const existingNickNorm = card.nickname ? normalizeHeader(card.nickname) : '';
+    if (
+      existingCanon === canonicalKey ||
+      existingNameNorm === canonicalKey ||
+      (existingNickNorm && existingNickNorm === canonicalKey)
+    ) {
+      return card;
+    }
+  }
+
+  // Soft containment match when bank is compatible
+  for (const card of existingCards) {
+    const existingNameNorm = normalizeHeader(card.name);
+    const existingBankNorm = normalizeHeader(card.bank);
+    const sameBank =
+      !normBank ||
+      existingBankNorm === normBank ||
+      existingBankNorm.includes(normBank) ||
+      normBank.includes(existingBankNorm);
+    if (
+      sameBank &&
+      canonicalKey.length >= 4 &&
+      existingNameNorm.length >= 4 &&
+      (existingNameNorm.includes(canonicalKey) || canonicalKey.includes(existingNameNorm))
+    ) {
+      return card;
+    }
+  }
+
+  return null;
 }
 
 function matchCategory(
@@ -525,69 +809,130 @@ export function buildTransactionsFromSheet(
   return { toImport, duplicateCount, skippedInvalid };
 }
 
-export function buildCardsFromSheet(
+/**
+ * Smart Upsert parser for credit cards:
+ * - Supports both `Money_Tarjetas_Simple.xlsx` and dashboard-style card sheets.
+ * - Skips TOTAL GENERAL / summary rows and ignores derived "Disponible" columns.
+ * - Normalizes bank/card aliases (NU BANK -> Nu Morada, Azul Rayados Visa -> BBVA Rayados,
+ *   Tarjeta de Crédito Open -> OpenBank, MercadoPago -> Mercado Pago).
+ * - Classifies each row into `toUpdate` (preserving visual design & active MSI) or `toCreate`.
+ * - Reads optional `Saldo_Actual` and `Estado` to upsert the corresponding `CardStatement`.
+ */
+export function buildCardsUpsertFromSheet(
   rows: Record<string, string>[],
   mapping: CardColumnMapping,
   existingCards: CreditCard[]
-): { toImport: Omit<CreditCard, 'id'>[]; duplicateCount: number; skippedInvalid: number } {
-  const existingKeys = new Set(
-    existingCards.map(
-      (c) => `${normalizeHeader(c.name)}|${normalizeHeader(c.bank)}|${c.last4 ?? ''}`
-    )
-  );
-  const toImport: Omit<CreditCard, 'id'>[] = [];
-  let duplicateCount = 0;
+): CardUpsertBuildResult {
+  const toCreate: CardUpsertCreateItem[] = [];
+  const toUpdate: CardUpsertUpdateItem[] = [];
+  const warnings: string[] = [];
   let skippedInvalid = 0;
 
-  for (const row of rows) {
-    const name = (mapping.name ? row[mapping.name] ?? '' : '').trim().slice(0, 50);
-    const bank = (mapping.bank ? row[mapping.bank] ?? '' : '').trim().slice(0, 50);
-    const limitNum = parseFlexibleAmount(mapping.limit ? row[mapping.limit] ?? '' : '');
+  const seenUpdateIds = new Set<string>();
+  const seenCreateKeys = new Set<string>();
 
-    if (!name || !bank || limitNum === null || limitNum <= 0) {
+  for (const row of rows) {
+    const rawName = (mapping.name ? row[mapping.name] ?? '' : '').trim();
+    const rawBank = (mapping.bank ? row[mapping.bank] ?? '' : '').trim();
+
+    if (!rawName && !rawBank) {
       skippedInvalid++;
       continue;
     }
 
-    const cutRaw = Number.parseInt(mapping.cutoffDay ? row[mapping.cutoffDay] ?? '' : '', 10);
-    const dueRaw = Number.parseInt(
-      mapping.paymentDueDay ? row[mapping.paymentDueDay] ?? '' : '',
-      10
+    if (isSummaryOrTotalRow(rawName, rawBank)) {
+      skippedInvalid++;
+      continue;
+    }
+
+    const limitNum = parseFlexibleAmount(mapping.limit ? row[mapping.limit] ?? '' : '');
+    if (limitNum === null || limitNum <= 0) {
+      skippedInvalid++;
+      continue;
+    }
+
+    const { displayName, displayBank, canonicalKey } = canonicalizeCardIdentity(
+      rawName || rawBank,
+      rawBank || rawName
     );
-    const cutoffDay = Number.isFinite(cutRaw) ? Math.min(31, Math.max(1, cutRaw)) : 15;
-    const paymentDueDay = Number.isFinite(dueRaw) ? Math.min(31, Math.max(1, dueRaw)) : 5;
+    const normBank = normalizeHeader(displayBank);
+    const cleanLimit = Math.min(100000000, Math.round(Math.abs(limitNum) * 100) / 100);
+
+    const parsedCutoff = parseFlexibleDayOfMonth(mapping.cutoffDay ? row[mapping.cutoffDay] ?? '' : '');
+    const parsedDue = parseFlexibleDayOfMonth(
+      mapping.paymentDueDay ? row[mapping.paymentDueDay] ?? '' : ''
+    );
+    const parsedBalance = mapping.balance
+      ? parseFlexibleAmountAllowZero(row[mapping.balance] ?? '')
+      : null;
+    const statementAmount =
+      parsedBalance !== null ? Math.min(100000000, Math.max(0, Math.round(Math.abs(parsedBalance) * 100) / 100)) : undefined;
+    const statementStatus = mapping.status
+      ? parseStatementStatusCell(row[mapping.status] ?? '')
+      : undefined;
 
     const last4Digits = (mapping.last4 ? row[mapping.last4] ?? '' : '').replace(/\D/g, '').slice(-4);
     const last4 = last4Digits.length === 4 ? last4Digits : undefined;
 
-    const netRaw = normalizeHeader(mapping.network ? row[mapping.network] ?? '' : '');
-    const tpl = resolveCardTemplate(undefined, `${bank} ${name}`);
-    let network: CardNetwork = tpl.defaultNetwork;
-    if (netRaw.includes('visa')) network = 'visa';
-    else if (netRaw.includes('master') || netRaw === 'mc') network = 'mastercard';
-    else if (netRaw.includes('amex') || netRaw.includes('american')) network = 'amex';
+    const matched = findMatchingExistingCard(existingCards, canonicalKey, normBank, last4);
 
-    const dedupeKey = `${normalizeHeader(name)}|${normalizeHeader(bank)}|${last4 ?? ''}`;
-    if (existingKeys.has(dedupeKey)) {
-      duplicateCount++;
-      continue;
+    if (matched) {
+      if (seenUpdateIds.has(matched.id)) continue;
+      seenUpdateIds.add(matched.id);
+
+      if (parsedDue === undefined) {
+        warnings.push(
+          `${matched.name}: no trae Día de pago en la hoja; se conservará su día ${matched.paymentDueDay} actual.`
+        );
+      }
+
+      toUpdate.push({
+        existingCard: matched,
+        limit: cleanLimit,
+        ...(parsedCutoff !== undefined ? { cutoffDay: parsedCutoff } : {}),
+        ...(parsedDue !== undefined ? { paymentDueDay: parsedDue } : {}),
+        ...(statementAmount !== undefined ? { statementAmount } : {}),
+        ...(statementStatus !== undefined ? { statementStatus } : {}),
+      });
+    } else {
+      const createKey = `${canonicalKey}|${normBank}|${last4 ?? ''}`;
+      if (seenCreateKeys.has(createKey)) continue;
+      seenCreateKeys.add(createKey);
+
+      const cutoffDay = parsedCutoff ?? 15;
+      const paymentDueDay = parsedDue ?? 5;
+      if (parsedDue === undefined) {
+        warnings.push(
+          `${displayName}: falta Día de pago en la hoja; se asignará día ${paymentDueDay} (editable después).`
+        );
+      }
+
+      const netRaw = normalizeHeader(mapping.network ? row[mapping.network] ?? '' : '');
+      const tpl = resolveCardTemplate(undefined, `${displayBank} ${displayName}`);
+      let network: CardNetwork = tpl.defaultNetwork;
+      if (netRaw.includes('visa')) network = 'visa';
+      else if (netRaw.includes('master') || netRaw === 'mc') network = 'mastercard';
+      else if (netRaw.includes('amex') || netRaw.includes('american')) network = 'amex';
+
+      toCreate.push({
+        card: {
+          name: displayName,
+          bank: displayBank,
+          color: tpl.fallbackColor,
+          limit: cleanLimit,
+          cutoffDay,
+          paymentDueDay,
+          bankTemplateId: tpl.id,
+          last4,
+          hideLast4: false,
+          network,
+          finish: tpl.defaultFinish,
+        },
+        ...(statementAmount !== undefined ? { statementAmount } : {}),
+        ...(statementStatus !== undefined ? { statementStatus } : {}),
+      });
     }
-    existingKeys.add(dedupeKey);
-
-    toImport.push({
-      name,
-      bank,
-      color: tpl.fallbackColor,
-      limit: Math.min(100000000, Math.round(Math.abs(limitNum) * 100) / 100),
-      cutoffDay,
-      paymentDueDay,
-      bankTemplateId: tpl.id,
-      last4,
-      hideLast4: false,
-      network,
-      finish: tpl.defaultFinish,
-    });
   }
 
-  return { toImport, duplicateCount, skippedInvalid };
+  return { toCreate, toUpdate, warnings, skippedInvalid };
 }
