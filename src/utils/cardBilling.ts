@@ -1,5 +1,16 @@
-import type { CardStatement, CreditCard, Transaction } from '../types/finance';
-import { clampedDate } from './creditRadar';
+import { FALLBACK_USD_MXN_RATE } from '../lib/exchangeRate';
+import type {
+  BudgetItem,
+  CardStatement,
+  CreditCard,
+  Subscription,
+  Transaction,
+} from '../types/finance';
+import {
+  clampedDate,
+  getNextDayOccurrence,
+  getSubscriptionGrossMonthlyMxn,
+} from './creditRadar';
 import { getMonthKey, parseISODate, shiftMonthKey, toISODate } from './format';
 
 const MS_PER_DAY = 86400000;
@@ -18,6 +29,15 @@ function diffDays(a: Date, b: Date): number {
 
 function roundMoney(value: number): number {
   return Math.round(value * 100) / 100;
+}
+
+export function normalizeLabel(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
 }
 
 export function monthsBetweenCycleKeys(fromKey: string, toKey: string): number {
@@ -80,6 +100,26 @@ export function getBillingCycleDates(card: CreditCard, cycleKey: string): Billin
 }
 
 /**
+ * Finds the exact occurrence date of `dayOfMonth` (1..31) falling inside `[startDate, cutoffDate]`.
+ */
+export function getOccurrenceInCycle(dates: BillingCycleDates, dayOfMonth: number): Date {
+  const safeDay = Math.min(31, Math.max(1, Math.round(dayOfMonth)));
+  const candStart = clampedDate(dates.startDate.getFullYear(), dates.startDate.getMonth(), safeDay);
+  if (candStart >= dates.startDate && candStart <= dates.cutoffDate) {
+    return candStart;
+  }
+  const candCutoff = clampedDate(
+    dates.cutoffDate.getFullYear(),
+    dates.cutoffDate.getMonth(),
+    safeDay
+  );
+  if (candCutoff >= dates.startDate && candCutoff <= dates.cutoffDate) {
+    return candCutoff;
+  }
+  return dates.cutoffDate;
+}
+
+/**
  * Returns the currently open cycle (which receives purchases made today)
  * and the most recent closed cycle (from previous cutoff + 1 up to last cutoff).
  */
@@ -100,6 +140,27 @@ export interface CycleMsiInstallment {
   remainingInstallmentsFromHere: number;
 }
 
+export type LinkedServiceCycleStatus = 'recent' | 'upcoming' | 'charged' | 'scheduled';
+
+export interface CycleLinkedService {
+  id: string;
+  kind: 'subscription' | 'fixed';
+  name: string;
+  amountMxn: number;
+  billingDay: number;
+  chargeDate: Date;
+  chargeISO: string;
+  /** True if a matching Transaction already exists in this cycle (prevents double-counting). */
+  alreadyInTransactions: boolean;
+  matchedTransactionId?: string;
+  cycleStatus: LinkedServiceCycleStatus;
+  /** Days relative to today: negative = days ago, 0 = today, positive = days until charge. */
+  daysFromToday: number;
+  isNewlyAddedInCycle: boolean;
+  subscription?: Subscription;
+  budgetItem?: BudgetItem;
+}
+
 export type BillingCycleDisplayStatus = 'open' | 'pending' | 'paid' | 'empty';
 
 export interface CardBillingCycleSummary {
@@ -110,12 +171,24 @@ export interface CardBillingCycleSummary {
   isLastClosed: boolean;
   regularTransactions: Transaction[];
   msiInstallments: CycleMsiInstallment[];
+  linkedServices: CycleLinkedService[];
   trackedRegularSpend: number;
+  /** Non-MSI transactions that are NOT duplicates of linked services. */
+  trackedPureExpenses: number;
   trackedMsiDue: number;
+  /** Total monthly amount of ALL linked subscriptions + fixed items on this card in this cycle. */
+  linkedServicesTotal: number;
+  /** Total monthly amount of linked subscriptions only. */
+  linkedSubscriptionsTotal: number;
+  /** Linked services not already represented by a transaction in this cycle. */
+  unloggedServicesTotal: number;
+  /** Independent Money automatic calculation: tracked expenses + MSI + unlogged subscriptions/fixed. */
   trackedTotal: number;
   statement: CardStatement | null;
-  /** Final official amount for this cycle (combining tracked spend & statement mode). */
+  /** Final official amount for this cycle (official statement if loaded, else Money's tracked total). */
   cycleAmount: number;
+  /** Difference: trackedTotal - cycleAmount when a manual statement exists. */
+  statementDelta: number;
   paidAmount: number;
   remainingToPay: number;
   status: BillingCycleDisplayStatus;
@@ -130,9 +203,13 @@ export interface CardBankingSummary {
   history: CardBillingCycleSummary[];
   /** Unpaid balance across last closed cycle + any older pending statements. */
   unpaidClosedBalance: number;
-  /** Non-MSI expenses (and any manual adjustment) accumulated in the currently open cycle. */
+  /** Non-MSI expenses + linked services accumulated in the currently open cycle. */
   openCycleAccumulated: number;
-  /** Remaining MSI principal starting from the current open cycle onward (no double counting with closed statements). */
+  /** Pure expenses breakdown (unpaid closed + non-service open cycle spend) for 4-col bar. */
+  expensesBreakdown: number;
+  /** Linked subscriptions + fixed budgets total on this card for 4-col bar. */
+  servicesBreakdown: number;
+  /** Remaining MSI principal starting from the current open cycle onward (no double counting). */
   remainingMsiBalance: number;
   /** Monthly MSI installment sum due in the open cycle. */
   openCycleMsiDue: number;
@@ -146,13 +223,112 @@ export interface CardBankingSummary {
   isBestCardToday: boolean;
 }
 
+function findMatchingTransactionForSubscription(
+  sub: Subscription,
+  chargeAmountMxn: number,
+  cycleTransactions: Transaction[],
+  usedTxIds: Set<string>
+): Transaction | null {
+  const normSubName = normalizeLabel(sub.name);
+
+  for (const tx of cycleTransactions) {
+    if (usedTxIds.has(tx.id)) continue;
+    // 1. Explicit link via subscriptionId
+    if (tx.subscriptionId && tx.subscriptionId === sub.id) {
+      return tx;
+    }
+    // 2. Normalized name + matching amount (within $1.50 MXN tolerance for USD rounding)
+    const amountClose = Math.abs(tx.amount - chargeAmountMxn) <= 1.5;
+    if (!amountClose) continue;
+    const normDesc = normalizeLabel(tx.description);
+    if (
+      normSubName.length >= 2 &&
+      (normDesc === normSubName ||
+        normDesc.includes(normSubName) ||
+        (normDesc.length >= 3 && normSubName.includes(normDesc)))
+    ) {
+      return tx;
+    }
+  }
+  return null;
+}
+
+function findMatchingTransactionForFixedBudget(
+  item: BudgetItem,
+  cycleTransactions: Transaction[],
+  usedTxIds: Set<string>
+): Transaction | null {
+  const normCat = normalizeLabel(item.category);
+  for (const tx of cycleTransactions) {
+    if (usedTxIds.has(tx.id)) continue;
+    const txCatNorm = normalizeLabel(tx.category);
+    const txDescNorm = normalizeLabel(tx.description);
+    if (txCatNorm === normCat && Math.abs(tx.amount - item.limit) <= 1.5) {
+      return tx;
+    }
+    if (
+      normCat.length >= 3 &&
+      txDescNorm.includes(normCat) &&
+      Math.abs(tx.amount - item.limit) <= 1.5
+    ) {
+      return tx;
+    }
+  }
+  return null;
+}
+
+function evaluateServiceCycleStatus(
+  chargeDate: Date,
+  today: Date,
+  isOpenCycle: boolean,
+  alreadyInTransactions: boolean,
+  createdAtISO: string | undefined,
+  cycleStartISO: string
+): { cycleStatus: LinkedServiceCycleStatus; daysFromToday: number; isNewlyAddedInCycle: boolean } {
+  const daysFromToday = diffDays(chargeDate, today);
+
+  let isNewlyAddedInCycle = false;
+  if (createdAtISO && createdAtISO >= cycleStartISO) {
+    const daysSinceCreated = diffDays(today, parseISODate(createdAtISO));
+    if (daysSinceCreated >= 0 && daysSinceCreated <= 3) {
+      isNewlyAddedInCycle = true;
+    }
+  }
+
+  if (!isOpenCycle) {
+    // Closed cycle: check if charged within the last 3 days
+    if (daysFromToday >= -3 && daysFromToday <= -1) {
+      return { cycleStatus: 'recent', daysFromToday, isNewlyAddedInCycle };
+    }
+    return { cycleStatus: 'charged', daysFromToday, isNewlyAddedInCycle };
+  }
+
+  // Open cycle
+  if (daysFromToday >= -3 && daysFromToday <= -1) {
+    return { cycleStatus: 'recent', daysFromToday, isNewlyAddedInCycle };
+  }
+  if (daysFromToday >= 0 && daysFromToday <= 3) {
+    return { cycleStatus: 'upcoming', daysFromToday, isNewlyAddedInCycle };
+  }
+  if (isNewlyAddedInCycle) {
+    return { cycleStatus: 'recent', daysFromToday, isNewlyAddedInCycle };
+  }
+  if (daysFromToday < -3 || alreadyInTransactions) {
+    return { cycleStatus: 'charged', daysFromToday, isNewlyAddedInCycle };
+  }
+  return { cycleStatus: 'scheduled', daysFromToday, isNewlyAddedInCycle };
+}
+
 function buildCycleSummary(
   card: CreditCard,
   cycleKey: string,
   openCycleKey: string,
   lastClosedCycleKey: string,
   cardTransactions: Transaction[],
+  cardSubscriptions: Subscription[],
+  cardFixedBudgets: BudgetItem[],
   statementMap: Map<string, CardStatement>,
+  usdToMxnRate: number,
   today: Date
 ): CardBillingCycleSummary {
   const dates = getBillingCycleDates(card, cycleKey);
@@ -187,13 +363,140 @@ function buildCycleSummary(
   regularTransactions.sort((a, b) => b.date.localeCompare(a.date));
   msiInstallments.sort((a, b) => b.monthlyAmount - a.monthlyAmount);
 
+  // Build linked services (active subscriptions + fixed budgets assigned to this card)
+  // For older historical cycles (older than lastClosedCycle), only attach services if there's
+  // no future-creation conflict (e.g., createdAt <= cutoffISO) and skip unlogged services on
+  // very old cycles that have neither transactions nor a statement.
+  const linkedServices: CycleLinkedService[] = [];
+  const matchedTxIds = new Set<string>();
+  const shouldIncludeRecurringServices = isOpen || isLastClosed;
+
+  for (const sub of cardSubscriptions) {
+    if (!sub.active) continue;
+    // If subscription was explicitly created AFTER this closed cycle ended, don't backfill it into past cycles
+    if (!isOpen && sub.createdAt && sub.createdAt > dates.cutoffISO) continue;
+    const chargeDate = getOccurrenceInCycle(dates, sub.billingDay);
+    const amountMxn = roundMoney(getSubscriptionGrossMonthlyMxn(sub, usdToMxnRate));
+    if (amountMxn <= 0) continue;
+
+    const matchedTx = findMatchingTransactionForSubscription(
+      sub,
+      amountMxn,
+      regularTransactions,
+      matchedTxIds
+    );
+    if (matchedTx) matchedTxIds.add(matchedTx.id);
+
+    // For cycles older than lastClosed, only include if matched by a real transaction or manual statement
+    if (!shouldIncludeRecurringServices && !matchedTx && !statement) continue;
+
+    const { cycleStatus, daysFromToday, isNewlyAddedInCycle } = evaluateServiceCycleStatus(
+      chargeDate,
+      today,
+      isOpen,
+      Boolean(matchedTx),
+      sub.createdAt,
+      dates.startISO
+    );
+
+    linkedServices.push({
+      id: `svc-sub-${sub.id}`,
+      kind: 'subscription',
+      name: sub.name,
+      amountMxn,
+      billingDay: sub.billingDay,
+      chargeDate,
+      chargeISO: toISODate(chargeDate),
+      alreadyInTransactions: Boolean(matchedTx),
+      ...(matchedTx ? { matchedTransactionId: matchedTx.id } : {}),
+      cycleStatus,
+      daysFromToday,
+      isNewlyAddedInCycle,
+      subscription: sub,
+    });
+  }
+
+  for (const fixed of cardFixedBudgets) {
+    const billingDay = fixed.dueDay ?? card.cutoffDay;
+    const chargeDate = getOccurrenceInCycle(dates, billingDay);
+    const amountMxn = roundMoney(fixed.limit);
+    if (amountMxn <= 0) continue;
+
+    const matchedTx = findMatchingTransactionForFixedBudget(
+      fixed,
+      regularTransactions,
+      matchedTxIds
+    );
+    if (matchedTx) matchedTxIds.add(matchedTx.id);
+
+    if (!shouldIncludeRecurringServices && !matchedTx && !statement) continue;
+
+    const { cycleStatus, daysFromToday, isNewlyAddedInCycle } = evaluateServiceCycleStatus(
+      chargeDate,
+      today,
+      isOpen,
+      Boolean(matchedTx),
+      undefined,
+      dates.startISO
+    );
+
+    linkedServices.push({
+      id: `svc-fix-${fixed.id}`,
+      kind: 'fixed',
+      name: fixed.category,
+      amountMxn,
+      billingDay,
+      chargeDate,
+      chargeISO: toISODate(chargeDate),
+      alreadyInTransactions: Boolean(matchedTx),
+      ...(matchedTx ? { matchedTransactionId: matchedTx.id } : {}),
+      cycleStatus,
+      daysFromToday,
+      isNewlyAddedInCycle,
+      budgetItem: fixed,
+    });
+  }
+
+  // Sort linked services: recent first, then upcoming, then charged, then scheduled
+  const statusOrder: Record<LinkedServiceCycleStatus, number> = {
+    recent: 0,
+    upcoming: 1,
+    charged: 2,
+    scheduled: 3,
+  };
+  linkedServices.sort(
+    (a, b) =>
+      statusOrder[a.cycleStatus] - statusOrder[b.cycleStatus] ||
+      a.chargeDate.getTime() - b.chargeDate.getTime()
+  );
+
   const trackedRegularSpend = roundMoney(
     regularTransactions.reduce((sum, tx) => sum + tx.amount, 0)
+  );
+  const trackedPureExpenses = roundMoney(
+    regularTransactions
+      .filter((tx) => !matchedTxIds.has(tx.id))
+      .reduce((sum, tx) => sum + tx.amount, 0)
   );
   const trackedMsiDue = roundMoney(
     msiInstallments.reduce((sum, item) => sum + item.monthlyAmount, 0)
   );
-  const trackedTotal = roundMoney(trackedRegularSpend + trackedMsiDue);
+  const linkedServicesTotal = roundMoney(
+    linkedServices.reduce((sum, svc) => sum + svc.amountMxn, 0)
+  );
+  const linkedSubscriptionsTotal = roundMoney(
+    linkedServices
+      .filter((svc) => svc.kind === 'subscription')
+      .reduce((sum, svc) => sum + svc.amountMxn, 0)
+  );
+  const unloggedServicesTotal = roundMoney(
+    linkedServices
+      .filter((svc) => !svc.alreadyInTransactions)
+      .reduce((sum, svc) => sum + svc.amountMxn, 0)
+  );
+
+  // Independent automatic Money total (no double-counting of matched service transactions)
+  const trackedTotal = roundMoney(trackedRegularSpend + trackedMsiDue + unloggedServicesTotal);
 
   let cycleAmount = trackedTotal;
   if (statement) {
@@ -204,6 +507,7 @@ function buildCycleSummary(
     }
   }
 
+  const statementDelta = statement ? roundMoney(trackedTotal - cycleAmount) : 0;
   const paidAmount = statement ? roundMoney(Math.max(0, statement.paidAmount)) : 0;
 
   let status: BillingCycleDisplayStatus;
@@ -224,12 +528,9 @@ function buildCycleSummary(
       remainingToPay = Math.max(0, roundMoney(cycleAmount - paidAmount));
     }
   } else if (isLastClosed) {
-    // Most recent closed cycle without manual confirmation is pending payment
     status = 'pending';
     remainingToPay = cycleAmount;
   } else {
-    // Older cycles without an explicit pending manual statement default to settled
-    // so historical expenses do not create phantom overdue debt.
     status = 'paid';
     remainingToPay = 0;
   }
@@ -242,11 +543,17 @@ function buildCycleSummary(
     isLastClosed,
     regularTransactions,
     msiInstallments,
+    linkedServices,
     trackedRegularSpend,
+    trackedPureExpenses,
     trackedMsiDue,
+    linkedServicesTotal,
+    linkedSubscriptionsTotal,
+    unloggedServicesTotal,
     trackedTotal,
     statement,
     cycleAmount,
+    statementDelta,
     paidAmount,
     remainingToPay,
     status,
@@ -256,17 +563,20 @@ function buildCycleSummary(
 }
 
 /**
- * Computes the complete real banking state for every credit card, including:
- * - Last closed statement ("Pago para no generar intereses")
- * - Open cycle spend (after last cutoff)
- * - Remaining MSI balance (from open cycle onward, without double counting closed cycles)
- * - Total accumulated debt & real available credit
- * - Monthly billing cycle history sorted newest -> oldest
+ * Computes the complete real banking state for every credit card, linking:
+ * - Credit card transactions (assigned by purchase date vs cutoffDay)
+ * - Active subscriptions / streaming assigned to the card (anti-duplicated)
+ * - Fixed budgets / apartados assigned to the card (anti-duplicated)
+ * - Active MSI installments
+ * - Manual bank statements (`override` | `add`) kept independent from Money's calculation
  */
 export function computeAllCardBanking(
   cards: CreditCard[],
   transactions: Transaction[],
   cardStatements: CardStatement[],
+  subscriptions: Subscription[] = [],
+  budgetItems: BudgetItem[] = [],
+  usdToMxnRate: number = FALLBACK_USD_MXN_RATE,
   ref: Date = new Date()
 ): CardBankingSummary[] {
   const today = startOfDay(ref);
@@ -276,11 +586,15 @@ export function computeAllCardBanking(
     const cardTransactions = transactions.filter(
       (tx) => tx.type === 'expense' && tx.paymentMethodId === card.id
     );
+    const cardSubscriptions = subscriptions.filter(
+      (s) => s.active && s.paymentMethodId === card.id
+    );
+    const cardFixedBudgets = budgetItems.filter(
+      (b) => b.type === 'fixed' && b.paymentMethodId === card.id
+    );
     const cardStatementList = cardStatements.filter((s) => s.cardId === card.id);
     const statementMap = new Map(cardStatementList.map((s) => [s.cycleKey, s]));
 
-    // Build set of cycle keys to show in history:
-    // Always open cycle + last 4 closed cycles + any cycle with transactions or statements (up to 12 cycles back)
     const cycleKeySet = new Set<string>([openCycleKey, lastClosedCycleKey]);
     for (let i = 1; i <= 4; i++) {
       cycleKeySet.add(shiftMonthKey(openCycleKey, -i));
@@ -307,7 +621,10 @@ export function computeAllCardBanking(
         openCycleKey,
         lastClosedCycleKey,
         cardTransactions,
+        cardSubscriptions,
+        cardFixedBudgets,
         statementMap,
+        usdToMxnRate,
         today
       )
     );
@@ -324,7 +641,6 @@ export function computeAllCardBanking(
         countedClosedKeys.add(cycle.cycleKey);
       }
     }
-    // Also check if there is any pending manual statement older than 12 months
     for (const stmt of cardStatementList) {
       if (
         stmt.cycleKey < openCycleKey &&
@@ -337,7 +653,7 @@ export function computeAllCardBanking(
     }
     unpaidClosedBalance = roundMoney(unpaidClosedBalance);
 
-    // Remaining MSI balance starting from openCycle onward (so closed installments in unpaidClosedBalance aren't double-counted)
+    // Remaining MSI balance starting from openCycle onward (no double counting with closed statements)
     let remainingMsiBalance = 0;
     for (const tx of cardTransactions) {
       if (!tx.isMsi || !tx.msiMonths || tx.msiMonths < 2) continue;
@@ -350,8 +666,12 @@ export function computeAllCardBanking(
     }
     remainingMsiBalance = roundMoney(remainingMsiBalance);
 
-    // Open cycle spend excluding MSI (because MSI from open cycle onward is already in remainingMsiBalance)
-    let openCycleAccumulated = openCycle.trackedRegularSpend;
+    // Open cycle spend excluding MSI (MSI from open cycle onward is in remainingMsiBalance)
+    // Includes pure regular expenses after last cutoff + ALL linked services in open cycle (anti-duplicated!)
+    const baseOpenCycleNonMsi = roundMoney(
+      openCycle.trackedPureExpenses + openCycle.linkedServicesTotal
+    );
+    let openCycleAccumulated = baseOpenCycleNonMsi;
     if (openCycle.statement) {
       if (openCycle.statement.mode === 'override') {
         openCycleAccumulated = Math.max(
@@ -360,7 +680,7 @@ export function computeAllCardBanking(
         );
       } else {
         openCycleAccumulated = roundMoney(
-          openCycle.trackedRegularSpend + openCycle.statement.statementAmount
+          baseOpenCycleNonMsi + openCycle.statement.statementAmount
         );
       }
     }
@@ -375,11 +695,14 @@ export function computeAllCardBanking(
     const utilizationPercent =
       card.limit > 0 ? Math.min(100, (totalAccumulatedDebt / card.limit) * 100) : 0;
 
+    // 4-column breakdown: Gastos + Suscripciones/Fijos + MSI === totalAccumulatedDebt
+    const servicesBreakdown = roundMoney(openCycle.linkedServicesTotal);
+    const expensesBreakdown = roundMoney(
+      Math.max(0, totalAccumulatedDebt - servicesBreakdown - remainingMsiBalance)
+    );
+
     const daysUntilNextCutoff = diffDays(openCycle.dates.cutoffDate, today);
     const daysSinceLastCutoff = Math.max(0, diffDays(today, lastClosedCycle.dates.cutoffDate));
-
-    // If bought today: if today === cutoffDate, purchase enters openCycle (due on openCycle.dueDate);
-    // otherwise also enters openCycle (due on openCycle.dueDate).
     const financingDaysIfBoughtToday = Math.max(0, diffDays(openCycle.dates.dueDate, today));
 
     return {
@@ -389,6 +712,8 @@ export function computeAllCardBanking(
       history,
       unpaidClosedBalance,
       openCycleAccumulated,
+      expensesBreakdown,
+      servicesBreakdown,
       remainingMsiBalance,
       openCycleMsiDue: openCycle.trackedMsiDue,
       totalAccumulatedDebt,
@@ -418,6 +743,139 @@ export function computeAllCardBanking(
   return results;
 }
 
+export interface RecentSubscriptionCharge {
+  subscription: Subscription;
+  card: CreditCard | undefined;
+  amountMxn: number;
+  chargeDate: Date;
+  daysAgo: number;
+  isNewlyAdded: boolean;
+}
+
+/**
+ * Returns active subscriptions that were charged recently (in the last 1..3 days in the current cycle,
+ * or newly added within the current open cycle after the last cutoff) without duplicating today/upcoming alerts.
+ */
+export function getRecentSubscriptionCharges(
+  subscriptions: Subscription[],
+  cards: CreditCard[],
+  usdToMxnRate: number = FALLBACK_USD_MXN_RATE,
+  ref: Date = new Date()
+): RecentSubscriptionCharge[] {
+  const today = startOfDay(ref);
+  const cardMap = new Map(cards.map((c) => [c.id, c]));
+  const items: RecentSubscriptionCharge[] = [];
+
+  for (const sub of subscriptions) {
+    if (!sub.active) continue;
+    const card = sub.paymentMethodId !== 'debit' ? cardMap.get(sub.paymentMethodId) : undefined;
+    const amountMxn = roundMoney(getSubscriptionGrossMonthlyMxn(sub, usdToMxnRate));
+    if (amountMxn <= 0) continue;
+
+    let chargeDate: Date;
+    let cycleStartISO: string;
+
+    if (card) {
+      const { openCycleKey } = getCurrentAndLastClosedCycleKeys(card, today);
+      const openDates = getBillingCycleDates(card, openCycleKey);
+      chargeDate = getOccurrenceInCycle(openDates, sub.billingDay);
+      cycleStartISO = openDates.startISO;
+    } else {
+      const thisMonthCharge = clampedDate(today.getFullYear(), today.getMonth(), sub.billingDay);
+      chargeDate =
+        thisMonthCharge <= today
+          ? thisMonthCharge
+          : clampedDate(today.getFullYear(), today.getMonth() - 1, sub.billingDay);
+      cycleStartISO = toISODate(new Date(today.getFullYear(), today.getMonth(), 1));
+    }
+
+    const daysAgo = diffDays(today, chargeDate);
+    const isRecentlyCharged = daysAgo >= 1 && daysAgo <= 3;
+
+    let isNewlyAdded = false;
+    if (sub.createdAt && sub.createdAt >= cycleStartISO) {
+      const daysSinceCreated = diffDays(today, parseISODate(sub.createdAt));
+      // Only surface as recent if it won't already appear in upcoming (next 0..7 days)
+      const nextDate = getNextDayOccurrence(sub.billingDay, today);
+      const daysUntilNext = diffDays(nextDate, today);
+      if (daysSinceCreated >= 0 && daysSinceCreated <= 3 && daysUntilNext > 7) {
+        isNewlyAdded = true;
+      }
+    }
+
+    if (isRecentlyCharged || isNewlyAdded) {
+      items.push({
+        subscription: sub,
+        card,
+        amountMxn,
+        chargeDate,
+        daysAgo: Math.max(0, daysAgo),
+        isNewlyAdded,
+      });
+    }
+  }
+
+  return items.sort((a, b) => a.daysAgo - b.daysAgo);
+}
+
+/**
+ * Helper to determine a discrete badge for any subscription row (used in SubscriptionsSection too).
+ */
+export function getSubscriptionTimingBadge(
+  sub: Subscription,
+  card: CreditCard | undefined,
+  ref: Date = new Date()
+): { label: string; tone: 'recent' | 'today' | 'upcoming' } | null {
+  const today = startOfDay(ref);
+
+  let openChargeDate: Date;
+  let cycleStartISO: string;
+
+  if (card) {
+    const { openCycleKey } = getCurrentAndLastClosedCycleKeys(card, today);
+    const openDates = getBillingCycleDates(card, openCycleKey);
+    openChargeDate = getOccurrenceInCycle(openDates, sub.billingDay);
+    cycleStartISO = openDates.startISO;
+  } else {
+    openChargeDate = clampedDate(today.getFullYear(), today.getMonth(), sub.billingDay);
+    cycleStartISO = toISODate(new Date(today.getFullYear(), today.getMonth(), 1));
+  }
+
+  const diffFromToday = diffDays(openChargeDate, today);
+  if (diffFromToday === 0) {
+    return { label: 'Hoy', tone: 'today' };
+  }
+  if (diffFromToday >= 1 && diffFromToday <= 3) {
+    return {
+      label: diffFromToday === 1 ? 'Mañana' : `En ${diffFromToday} días`,
+      tone: 'upcoming',
+    };
+  }
+  if (diffFromToday >= -3 && diffFromToday <= -1) {
+    return { label: 'Reciente', tone: 'recent' };
+  }
+
+  // Also check next month occurrence for upcoming within 3 days (month boundary)
+  const nextDate = getNextDayOccurrence(sub.billingDay, today);
+  const daysUntilNext = diffDays(nextDate, today);
+  if (daysUntilNext === 0) return { label: 'Hoy', tone: 'today' };
+  if (daysUntilNext >= 1 && daysUntilNext <= 3) {
+    return {
+      label: daysUntilNext === 1 ? 'Mañana' : `En ${daysUntilNext} días`,
+      tone: 'upcoming',
+    };
+  }
+
+  if (sub.createdAt && sub.createdAt >= cycleStartISO) {
+    const daysSinceCreated = diffDays(today, parseISODate(sub.createdAt));
+    if (daysSinceCreated >= 0 && daysSinceCreated <= 3) {
+      return { label: 'Reciente', tone: 'recent' };
+    }
+  }
+
+  return null;
+}
+
 /**
  * Generates selectable billing cycles for the "Cargar estado de cuenta" modal
  * (open cycle + last 11 closed cycles).
@@ -425,7 +883,13 @@ export function computeAllCardBanking(
 export function getSelectableCyclesForCard(
   card: CreditCard,
   ref: Date = new Date()
-): { cycleKey: string; label: string; dates: BillingCycleDates; isOpen: boolean; isLastClosed: boolean }[] {
+): {
+  cycleKey: string;
+  label: string;
+  dates: BillingCycleDates;
+  isOpen: boolean;
+  isLastClosed: boolean;
+}[] {
   const { openCycleKey, lastClosedCycleKey } = getCurrentAndLastClosedCycleKeys(card, ref);
   const options: {
     cycleKey: string;

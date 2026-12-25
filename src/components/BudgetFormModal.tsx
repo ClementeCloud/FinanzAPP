@@ -7,8 +7,10 @@ import {
   Receipt,
   SlidersHorizontal,
   Sparkles,
+  Wallet,
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { resolveCardTemplate } from '../data/bankTemplates';
 import {
   BUDGET_COLOR_PALETTE,
   CATEGORY_COLORS,
@@ -16,6 +18,7 @@ import {
   type BudgetIconKey,
   type BudgetItem,
   type BudgetType,
+  type CreditCard,
   type CustomCategoryItem,
 } from '../types/finance';
 import { sanitizeDecimalInput, sanitizeIntegerInput } from '../utils/format';
@@ -27,6 +30,7 @@ export interface BudgetSavePayload {
   limit: number;
   type: BudgetType;
   dueDay?: number;
+  paymentMethodId?: string;
   color: string;
   icon: BudgetIconKey;
   isCustomCategory: boolean;
@@ -35,6 +39,7 @@ export interface BudgetSavePayload {
 interface BudgetFormModalProps {
   open: boolean;
   onClose: () => void;
+  cards?: CreditCard[];
   editingBudget: BudgetItem | null;
   editingFixedPaid?: boolean;
   existingBudgets: BudgetItem[];
@@ -46,6 +51,7 @@ interface BudgetFormModalProps {
 export function BudgetFormModal({
   open,
   onClose,
+  cards = [],
   editingBudget,
   editingFixedPaid = false,
   existingBudgets,
@@ -59,6 +65,7 @@ export function BudgetFormModal({
   const [customName, setCustomName] = useState<string>('');
   const [limitStr, setLimitStr] = useState<string>('');
   const [dueDayStr, setDueDayStr] = useState<string>('');
+  const [paymentMethodId, setPaymentMethodId] = useState<string>('debit');
   const [color, setColor] = useState<string>(BUDGET_COLOR_PALETTE[0].hex);
   const [icon, setIcon] = useState<BudgetIconKey>('tag');
   const [error, setError] = useState<string | null>(null);
@@ -90,6 +97,7 @@ export function BudgetFormModal({
     if (editingBudget) {
       setBudgetType(editingBudget.type === 'fixed' ? 'fixed' : 'variable');
       setDueDayStr(editingBudget.dueDay ? String(editingBudget.dueDay) : '');
+      setPaymentMethodId(editingBudget.paymentMethodId ?? 'debit');
       const isBuiltin = EXPENSE_CATEGORIES.some(
         (c) => c.toLowerCase() === editingBudget.category.toLowerCase()
       );
@@ -115,6 +123,7 @@ export function BudgetFormModal({
     } else {
       setBudgetType('fixed');
       setDueDayStr('');
+      setPaymentMethodId('debit');
       const firstAvail = availableExistingCategories[0] ?? '';
       if (firstAvail) {
         setCategoryMode('existing');
@@ -192,6 +201,7 @@ export function BudgetFormModal({
         limit: Math.min(100000000, Math.round(parsedLimit * 100) / 100),
         type: budgetType,
         ...(parsedDueDay !== undefined ? { dueDay: parsedDueDay } : {}),
+        ...(budgetType === 'fixed' && paymentMethodId ? { paymentMethodId } : {}),
         color,
         icon,
         isCustomCategory: !isBuiltin,
@@ -477,36 +487,96 @@ export function BudgetFormModal({
           </div>
         </div>
 
-        {/* Optional Due Day for Fixed Expenses */}
+        {/* Optional Due Day + Associated Card/Account for Fixed Expenses */}
         {isFixed && (
-          <div>
-            <label
-              htmlFor="budget-due-day-input"
-              className="block text-[12px] font-medium mb-1.5"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              Día límite / de pago (opcional, 1–31)
-            </label>
-            <input
-              id="budget-due-day-input"
-              type="text"
-              inputMode="numeric"
-              autoComplete="off"
-              placeholder="Ej. 5 (ordena qué se cubre primero)"
-              value={dueDayStr}
-              onChange={(e) => {
-                setDueDayStr(sanitizeIntegerInput(e.target.value, 2));
-                setError(null);
-              }}
-              className="w-full rounded-[13px] px-3.5 py-2.5 text-[14.5px] font-medium tabular-nums outline-none"
-              style={{
-                backgroundColor: 'var(--bg-card-subtle)',
-                border: '1px solid var(--border-hairline)',
-              }}
-            />
-            <p className="text-[11px] mt-1.5" style={{ color: 'var(--text-tertiary)' }}>
-              Tus ingresos se asignan en cascada empezando por los apartados con fecha más cercana.
-            </p>
+          <div className="space-y-3.5">
+            <div>
+              <label
+                htmlFor="budget-due-day-input"
+                className="block text-[12px] font-medium mb-1.5"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                Día límite / de pago (opcional, 1–31)
+              </label>
+              <input
+                id="budget-due-day-input"
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                placeholder="Ej. 5 (ordena qué se cubre primero)"
+                value={dueDayStr}
+                onChange={(e) => {
+                  setDueDayStr(sanitizeIntegerInput(e.target.value, 2));
+                  setError(null);
+                }}
+                className="w-full rounded-[13px] px-3.5 py-2.5 text-[16px] font-medium tabular-nums outline-none"
+                style={{
+                  backgroundColor: 'var(--bg-card-subtle)',
+                  border: '1px solid var(--border-hairline)',
+                }}
+              />
+              <p className="text-[11px] mt-1.5" style={{ color: 'var(--text-tertiary)' }}>
+                Tus ingresos se asignan en cascada empezando por los apartados con fecha más cercana.
+              </p>
+            </div>
+
+            <div>
+              <span
+                className="block text-[12px] font-medium mb-2"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                Tarjeta / Cuenta asociada (opcional)
+              </span>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPaymentMethodId('debit')}
+                  className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-[12.5px] font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      paymentMethodId === 'debit' ? 'var(--accent-soft)' : 'var(--bg-card-subtle)',
+                    border:
+                      paymentMethodId === 'debit'
+                        ? '1.5px solid var(--accent)'
+                        : '1px solid var(--border-hairline)',
+                    color: paymentMethodId === 'debit' ? 'var(--accent)' : 'var(--text-primary)',
+                  }}
+                >
+                  <Wallet size={13} />
+                  Débito / Efectivo
+                </button>
+
+                {cards.map((card) => {
+                  const selected = paymentMethodId === card.id;
+                  const tpl = resolveCardTemplate(card.bankTemplateId, card.bank);
+                  return (
+                    <button
+                      key={card.id}
+                      type="button"
+                      onClick={() => setPaymentMethodId(card.id)}
+                      className="inline-flex items-center gap-2 rounded-full px-3.5 py-2 text-[12.5px] font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: selected ? 'var(--accent-soft)' : 'var(--bg-card-subtle)',
+                        border: selected
+                          ? '1.5px solid var(--accent)'
+                          : '1px solid var(--border-hairline)',
+                        color: selected ? 'var(--accent)' : 'var(--text-primary)',
+                      }}
+                    >
+                      <span
+                        className="h-2.5 w-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: tpl.swatch }}
+                      />
+                      <span className="truncate max-w-[130px]">{card.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] mt-1.5" style={{ color: 'var(--text-tertiary)' }}>
+                Si lo asignas a una tarjeta de crédito, se sumará automáticamente a su corte sin
+                duplicarse al registrar el pago.
+              </p>
+            </div>
           </div>
         )}
 

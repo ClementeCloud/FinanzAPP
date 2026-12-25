@@ -4,11 +4,13 @@ import {
   ChevronRight,
   Clock,
   CreditCard as CardIcon,
+  Receipt,
   Repeat,
   TrendingUp,
 } from 'lucide-react';
 import { resolveCardTemplate } from '../data/bankTemplates';
 import type { PriceIncreaseAlert } from '../lib/catalogSync';
+import { formatCycleDateShort, type RecentSubscriptionCharge } from '../utils/cardBilling';
 import type {
   CardRadarMetrics,
   ExpiringTrialItem,
@@ -23,6 +25,7 @@ interface NotificationCenterModalProps {
   open: boolean;
   onClose: () => void;
   priceAlerts: PriceIncreaseAlert[];
+  recentCharges?: RecentSubscriptionCharge[];
   upcomingSubs: UpcomingSubscriptionCharge[];
   expiringTrials: ExpiringTrialItem[];
   upcomingCardDues: CardRadarMetrics[];
@@ -39,6 +42,7 @@ export function NotificationCenterModal({
   open,
   onClose,
   priceAlerts,
+  recentCharges = [],
   upcomingSubs,
   expiringTrials,
   upcomingCardDues,
@@ -52,6 +56,7 @@ export function NotificationCenterModal({
 }: NotificationCenterModalProps) {
   const totalCount =
     priceAlerts.length +
+    recentCharges.length +
     upcomingSubs.length +
     expiringTrials.length +
     upcomingCardDues.length;
@@ -63,7 +68,7 @@ export function NotificationCenterModal({
       title="Notificaciones"
       subtitle={
         totalCount > 0
-          ? `${totalCount} ${totalCount === 1 ? 'aviso próximo' : 'avisos próximos'} · Toca cualquiera para abrirlo`
+          ? `${totalCount} ${totalCount === 1 ? 'aviso' : 'avisos'} · Toca cualquiera para abrirlo`
           : 'Tus tarjetas y suscripciones están al día'
       }
     >
@@ -77,8 +82,8 @@ export function NotificationCenterModal({
           </span>
           <p className="text-[15px] font-semibold">Sin avisos pendientes</p>
           <p className="text-[12.5px] max-w-[260px] mx-auto" style={{ color: 'var(--text-secondary)' }}>
-            Aquí aparecerán aumentos de precio, pagos próximos de tarjetas, cobros de la semana y
-            pruebas gratis por vencer.
+            Aquí aparecerán cargos recientes, aumentos de precio, pagos próximos de tarjetas, cobros
+            de la semana y pruebas gratis por vencer.
           </p>
         </div>
       ) : (
@@ -102,6 +107,65 @@ export function NotificationCenterModal({
                 onOpenSubscription={(subId) => onSelectSubscription(subId)}
                 compact
               />
+            </section>
+          )}
+
+          {/* (a2) Recent Subscription Charges in Current Cycle */}
+          {recentCharges.length > 0 && (
+            <section className="space-y-2">
+              <h2
+                className="text-[11.5px] font-semibold uppercase tracking-[0.05em] inline-flex items-center gap-1.5 px-0.5"
+                style={{ color: 'var(--accent)' }}
+              >
+                <Receipt size={13} />
+                Cargos recientes ({recentCharges.length})
+              </h2>
+              <ul className="surface-elevated rounded-[18px] overflow-hidden hairline-list">
+                {recentCharges.map(({ subscription, card, amountMxn, chargeDate, daysAgo }) => (
+                  <li key={`recent-${subscription.id}`}>
+                    <button
+                      type="button"
+                      onClick={() => onSelectSubscription(subscription.id)}
+                      className="w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left transition-opacity active:opacity-70 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <BrandLogo
+                          name={subscription.name}
+                          brandColor={subscription.color}
+                          logoSlug={subscription.logoSlug}
+                          customLogoUrl={subscription.customLogoUrl}
+                          badgeText={subscription.badgeText}
+                          size="sm"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[13.5px] font-semibold leading-snug break-words">
+                            Cargo reciente: {subscription.name}
+                          </p>
+                          <p className="text-[11.5px] mt-0.5 truncate" style={{ color: 'var(--text-secondary)' }}>
+                            <span className="font-semibold" style={{ color: 'var(--accent)' }}>
+                              {daysAgo === 0
+                                ? 'Hoy'
+                                : daysAgo === 1
+                                  ? 'Ayer'
+                                  : formatCycleDateShort(chargeDate)}
+                            </span>
+                            {' · '}
+                            {card ? `en ${card.name}` : 'en Débito'}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <Money
+                          amount={amountMxn}
+                          privacyMode={privacyMode}
+                          className="text-[13.5px] font-bold tabular-nums"
+                        />
+                        <ChevronRight size={16} style={{ color: 'var(--text-tertiary)' }} />
+                      </div>
+                    </button>
+                  </li>
+                ))}
+              </ul>
             </section>
           )}
 

@@ -61,8 +61,10 @@ const PRIVACY_STORAGE_KEY = 'money_privacy_mode';
 const SCHEME_STORAGE_KEY = 'money_color_scheme';
 const ICON_STORAGE_KEY = 'money_app_icon';
 const BUDGET_ITEMS_STORAGE_KEY = 'money_budget_items_v1';
+const BUDGET_CARD_LINKS_STORAGE_KEY = 'money_budget_card_links_v1';
 const CUSTOM_CATEGORIES_STORAGE_KEY = 'money_custom_categories_v1';
 const SUBSCRIPTIONS_STORAGE_KEY = 'money_subscriptions_v1';
+const SUBSCRIPTION_META_STORAGE_KEY = 'money_subscription_meta_v1';
 const CARD_STATEMENTS_STORAGE_KEY = 'cardStatements';
 
 const VALID_COLORS = Object.keys(CARD_THEMES);
@@ -168,6 +170,9 @@ function sanitizeBudgetItems(raw: unknown): BudgetItem[] {
       type === 'fixed' && rawDueDay !== undefined && rawDueDay >= 1 && rawDueDay <= 31
         ? rawDueDay
         : undefined;
+    const rawPaymentMethodId = cleanSingleLine(obj.paymentMethodId, 64);
+    const paymentMethodId =
+      type === 'fixed' && rawPaymentMethodId ? rawPaymentMethodId : undefined;
 
     items.push({
       id,
@@ -175,6 +180,7 @@ function sanitizeBudgetItems(raw: unknown): BudgetItem[] {
       limit: Math.min(100000000, Math.max(1, Math.round(limit * 100) / 100)),
       type,
       ...(dueDay !== undefined ? { dueDay } : {}),
+      ...(paymentMethodId ? { paymentMethodId } : {}),
       ...(color ? { color } : {}),
       ...(icon ? { icon } : {}),
     });
@@ -368,6 +374,10 @@ function sanitizeSubscriptionObject(raw: Record<string, unknown>, id: string): S
       ? Math.min(100000000, Math.max(0.01, Math.round(raw.ignoredCatalogPrice * 100) / 100))
       : undefined;
   const markedForCancel = raw.markedForCancel === true ? true : undefined;
+  const createdAt =
+    typeof raw.createdAt === 'string' && CALENDAR_DATE_REGEX.test(raw.createdAt)
+      ? raw.createdAt
+      : undefined;
 
   return {
     id,
@@ -386,6 +396,7 @@ function sanitizeSubscriptionObject(raw: Record<string, unknown>, id: string): S
       typeof raw.color === 'string' && HEX_COLOR_REGEX.test(raw.color) ? raw.color : '#0A84FF',
     badgeText: cleanSingleLine(raw.badgeText, 6) || name.slice(0, 2).toUpperCase(),
     active: raw.active !== false,
+    ...(createdAt ? { createdAt } : {}),
     ...(platformId ? { platformId } : {}),
     ...(planId ? { planId } : {}),
     ...(planName ? { planName } : {}),
@@ -769,6 +780,87 @@ function saveLocalSubscriptions(items: Subscription[]): void {
   }
 }
 
+function loadLocalBudgetCardLinks(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(BUDGET_CARD_LINKS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const cleanK = cleanSingleLine(k, 64);
+      const cleanV = cleanSingleLine(v, 64);
+      if (cleanK && cleanV) out[cleanK] = cleanV;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalBudgetCardLinks(map: Record<string, string>): void {
+  try {
+    localStorage.setItem(BUDGET_CARD_LINKS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+function mergeBudgetCardLinks(items: BudgetItem[]): BudgetItem[] {
+  const links = loadLocalBudgetCardLinks();
+  return items.map((item) => {
+    if (item.type !== 'fixed') return item;
+    const pm = item.paymentMethodId || links[item.id];
+    return pm ? { ...item, paymentMethodId: pm } : item;
+  });
+}
+
+function syncBudgetCardLinksFromItems(items: BudgetItem[]): void {
+  const map: Record<string, string> = {};
+  for (const item of items) {
+    if (item.type === 'fixed' && item.paymentMethodId) {
+      map[item.id] = item.paymentMethodId;
+    }
+  }
+  saveLocalBudgetCardLinks(map);
+}
+
+function loadLocalSubscriptionMeta(): Record<string, { createdAt?: string }> {
+  try {
+    const raw = localStorage.getItem(SUBSCRIPTION_META_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, { createdAt?: string }> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object') continue;
+      const createdAt = (v as Record<string, unknown>).createdAt;
+      if (typeof createdAt === 'string' && CALENDAR_DATE_REGEX.test(createdAt)) {
+        out[k] = { createdAt };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalSubscriptionMeta(map: Record<string, { createdAt?: string }>): void {
+  try {
+    localStorage.setItem(SUBSCRIPTION_META_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+function mergeSubscriptionMeta(items: Subscription[]): Subscription[] {
+  const meta = loadLocalSubscriptionMeta();
+  return items.map((sub) => {
+    const createdAt = sub.createdAt ?? meta[sub.id]?.createdAt;
+    return createdAt ? { ...sub, createdAt } : sub;
+  });
+}
+
 function loadLocalCardStatements(): CardStatement[] {
   try {
     const raw = localStorage.getItem(CARD_STATEMENTS_STORAGE_KEY);
@@ -789,13 +881,13 @@ function saveLocalCardStatements(items: CardStatement[]): void {
 
 function createInitialLocalState(): FinanceState {
   const seed = createSeedState();
-  const localBudgets = loadLocalBudgetItems();
+  const localBudgets = mergeBudgetCardLinks(loadLocalBudgetItems());
   const localCustomCats = loadLocalCustomCategories();
   const localSubs = loadLocalSubscriptions();
   const localStatements = loadLocalCardStatements();
   return {
     ...seed,
-    subscriptions: localSubs ?? seed.subscriptions,
+    subscriptions: mergeSubscriptionMeta(localSubs ?? seed.subscriptions),
     budgets: budgetItemsToLegacyMap(localBudgets),
     budgetItems: localBudgets,
     customCategories: localCustomCats,
@@ -960,8 +1052,10 @@ export function useFinanceStore() {
       unsubSubs = onSnapshot(
         subsQuery,
         (snap) => {
-          const subscriptions: Subscription[] = snap.docs.map((d) =>
-            sanitizeSubscriptionObject(d.data() as Record<string, unknown>, d.id)
+          const subscriptions: Subscription[] = mergeSubscriptionMeta(
+            snap.docs.map((d) =>
+              sanitizeSubscriptionObject(d.data() as Record<string, unknown>, d.id)
+            )
           );
           saveLocalSubscriptions(subscriptions);
           loadedSubs = true;
@@ -1012,7 +1106,7 @@ export function useFinanceStore() {
             ...(d.data() as Record<string, unknown>),
             id: d.id,
           }));
-          const nextItems = sanitizeBudgetItems(rawItems);
+          const nextItems = mergeBudgetCardLinks(sanitizeBudgetItems(rawItems));
           saveLocalBudgetItems(nextItems);
           loadedBudgetItems = true;
           setState((prev) => ({
@@ -1371,7 +1465,14 @@ export function useFinanceStore() {
       const newRef = currentUser ? doc(collection(db, 'subscriptions')) : null;
       const newId =
         newRef?.id ?? `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-      const cleanSub = sanitizeSubscriptionObject(sub as unknown as Record<string, unknown>, newId);
+      const now = new Date();
+      const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const cleanSub = sanitizeSubscriptionObject(
+        { ...(sub as unknown as Record<string, unknown>), createdAt: sub.createdAt ?? todayISO },
+        newId
+      );
+      const nextMeta = { ...loadLocalSubscriptionMeta(), [newId]: { createdAt: cleanSub.createdAt } };
+      saveLocalSubscriptionMeta(nextMeta);
       commitLocalSubscriptions([...latestSubscriptionsRef.current, cleanSub]);
 
       if (!currentUser || !newRef) return true;
@@ -1461,6 +1562,7 @@ export function useFinanceStore() {
       latestBudgetItemsRef.current = nextItems;
       latestCustomCategoriesRef.current = nextCustomCats;
       saveLocalBudgetItems(nextItems);
+      syncBudgetCardLinksFromItems(nextItems);
       saveLocalCustomCategories(nextCustomCats);
       setState((prev) => ({
         ...prev,
@@ -1479,6 +1581,7 @@ export function useFinanceStore() {
         limit: number;
         type: BudgetType;
         dueDay?: number;
+        paymentMethodId?: string;
         color: string;
         icon: BudgetIconKey;
         isCustomCategory: boolean;
@@ -1497,6 +1600,10 @@ export function useFinanceStore() {
         payload.dueDay <= 31
           ? payload.dueDay
           : undefined;
+      const cleanPaymentMethodId =
+        cleanType === 'fixed' && payload.paymentMethodId
+          ? cleanSingleLine(payload.paymentMethodId, 64)
+          : undefined;
 
       const currentItems = latestBudgetItemsRef.current;
       let savedItem: BudgetItem | null = null;
@@ -1510,6 +1617,7 @@ export function useFinanceStore() {
             limit: payload.limit,
             type: cleanType,
             ...(cleanDueDay !== undefined ? { dueDay: cleanDueDay } : {}),
+            ...(cleanPaymentMethodId ? { paymentMethodId: cleanPaymentMethodId } : {}),
             color: payload.color,
             icon: payload.icon,
           };
@@ -1522,6 +1630,7 @@ export function useFinanceStore() {
           limit: payload.limit,
           type: cleanType,
           ...(cleanDueDay !== undefined ? { dueDay: cleanDueDay } : {}),
+          ...(cleanPaymentMethodId ? { paymentMethodId: cleanPaymentMethodId } : {}),
           color: payload.color,
           icon: payload.icon,
         };

@@ -63,6 +63,7 @@ export interface BudgetItem {
   limit: number;
   type: BudgetType;
   dueDay?: number; // 1 - 31 (optional, used for fixed expense ordering)
+  paymentMethodId?: string; // optional 'debit' or creditCard.id for fixed expenses
   color?: string;
   icon?: BudgetIconKey;
 }
@@ -102,6 +103,7 @@ export interface Transaction {
   paymentMethodId: string; // 'debit' or creditCard.id
   isMsi?: boolean;
   msiMonths?: MsiTerm;
+  subscriptionId?: string; // optional link to Subscription for anti-duplication
 }
 
 export interface PriceHistoryEntry {
@@ -128,6 +130,7 @@ export interface Subscription {
   color: string;
   badgeText: string;
   active: boolean;
+  createdAt?: string; // YYYY-MM-DD when added
   // Enhanced catalog, branding, split, trial, currency & price tracking fields
   platformId?: string;
   planId?: string;

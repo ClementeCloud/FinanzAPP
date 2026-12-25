@@ -6,7 +6,7 @@ interface BrandLogoProps {
   logoSlug?: string;
   customLogoUrl?: string;
   badgeText?: string;
-  size?: 'sm' | 'md' | 'lg';
+  size?: 'xs' | 'sm' | 'md' | 'lg';
 }
 
 function isVeryDarkHex(hex: string): boolean {
@@ -46,14 +46,29 @@ export function BrandLogo({
   }, [src]);
 
   const boxClass =
-    size === 'sm'
-      ? 'h-8 w-8 rounded-[10px]'
-      : size === 'lg'
-        ? 'h-12 w-12 rounded-[14px]'
-        : 'h-10 w-10 rounded-[12px]';
-  const imgClass = size === 'sm' ? 'h-4 w-4' : size === 'lg' ? 'h-6 w-6' : 'h-5 w-5';
+    size === 'xs'
+      ? 'h-6 w-6 rounded-[7px]'
+      : size === 'sm'
+        ? 'h-8 w-8 rounded-[10px]'
+        : size === 'lg'
+          ? 'h-12 w-12 rounded-[14px]'
+          : 'h-10 w-10 rounded-[12px]';
+  const imgClass =
+    size === 'xs'
+      ? 'h-3.5 w-3.5'
+      : size === 'sm'
+        ? 'h-4 w-4'
+        : size === 'lg'
+          ? 'h-6 w-6'
+          : 'h-5 w-5';
   const textClass =
-    size === 'sm' ? 'text-[10px]' : size === 'lg' ? 'text-[14px]' : 'text-[12px]';
+    size === 'xs'
+      ? 'text-[9px]'
+      : size === 'sm'
+        ? 'text-[10px]'
+        : size === 'lg'
+          ? 'text-[14px]'
+          : 'text-[12px]';
 
   const initials = (badgeText?.trim() || name.trim().slice(0, 2).toUpperCase() || '★').slice(0, 4);
 

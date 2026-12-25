@@ -342,7 +342,7 @@ export function CardStatementModal({
               <p className="text-[11.5px] mt-0.5 leading-snug" style={{ color: 'var(--text-secondary)' }}>
                 Agrega este importe encima de los{' '}
                 <Money amount={trackedTotal} privacyMode={privacyMode} className="font-semibold" />{' '}
-                capturados en Movimientos.
+                rastreados por Money (gastos + servicios).
               </p>
             </div>
           </button>

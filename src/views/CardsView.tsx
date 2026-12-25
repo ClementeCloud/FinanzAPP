@@ -1,6 +1,7 @@
 import {
   CalendarPlus,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   CreditCard as CardIcon,
   Eye,
@@ -16,19 +17,23 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { ActionSheetDialog } from '../components/ActionSheetDialog';
+import { BrandLogo } from '../components/BrandLogo';
 import { CardCycleDetailModal } from '../components/CardCycleDetailModal';
 import { CardFormModal } from '../components/CardFormModal';
 import { CardPaymentModal } from '../components/CardPaymentModal';
 import { CardStatementModal } from '../components/CardStatementModal';
+import { CategoryIcon } from '../components/CategoryIcon';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Money } from '../components/Money';
 import { WalletCardFace } from '../components/WalletCardFace';
 import type {
+  BudgetItem,
   CardStatement,
   CardStatementMode,
   CardStatementStatus,
   CreditCard,
   CustomCategoryItem,
+  Subscription,
   Transaction,
 } from '../types/finance';
 import {
@@ -36,13 +41,17 @@ import {
   formatCycleDateShort,
   formatCycleDateWithYear,
   type CardBillingCycleSummary,
+  type CycleLinkedService,
 } from '../utils/cardBilling';
 
 interface CardsViewProps {
   cards: CreditCard[];
   transactions: Transaction[];
+  subscriptions: Subscription[];
+  budgetItems: BudgetItem[];
   cardStatements: CardStatement[];
   customCategories?: CustomCategoryItem[];
+  usdToMxnRate: number;
   privacyMode: boolean;
   focusedCardId?: string | null;
   onClearFocusedCard?: () => void;
@@ -79,15 +88,39 @@ interface CardsViewProps {
   }) => void;
   onDeleteCardStatement: (cardId: string, cycleKey: string) => void;
   onEditTransaction: (tx: Transaction) => void;
+  onEditSubscription: (subscriptionId: string) => void;
+  onEditFixedBudget: (budgetId: string) => void;
   onOpenImport: () => void;
   onExportCard: (card: CreditCard) => void;
+}
+
+function getLinkedServiceStatusPill(svc: CycleLinkedService) {
+  if (svc.cycleStatus === 'recent') {
+    return { label: 'Reciente', bg: 'var(--accent-soft)', color: 'var(--accent)' };
+  }
+  if (svc.cycleStatus === 'upcoming') {
+    const label =
+      svc.daysFromToday === 0
+        ? 'Hoy'
+        : svc.daysFromToday === 1
+          ? 'Mañana'
+          : `En ${svc.daysFromToday} días`;
+    return { label, bg: 'var(--warning-soft)', color: 'var(--warning)' };
+  }
+  if (svc.cycleStatus === 'charged') {
+    return { label: 'Cobrado este ciclo', bg: 'var(--positive-soft)', color: 'var(--positive)' };
+  }
+  return { label: 'Por cobrar', bg: 'var(--bg-grouped)', color: 'var(--text-secondary)' };
 }
 
 export function CardsView({
   cards,
   transactions,
+  subscriptions,
+  budgetItems,
   cardStatements,
   customCategories = [],
+  usdToMxnRate,
   privacyMode,
   focusedCardId,
   onClearFocusedCard,
@@ -99,6 +132,8 @@ export function CardsView({
   onMarkCycleStatus,
   onDeleteCardStatement,
   onEditTransaction,
+  onEditSubscription,
+  onEditFixedBudget,
   onOpenImport,
   onExportCard,
 }: CardsViewProps) {
@@ -106,6 +141,7 @@ export function CardsView({
   const [editingCard, setEditingCard] = useState<CreditCard | null>(null);
   const [deletingCard, setDeletingCard] = useState<CreditCard | null>(null);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(() => cards[0]?.id ?? null);
+  const [servicesExpanded, setServicesExpanded] = useState(false);
 
   // iOS Action Sheet & Banking Modals
   const [cardMenuOpen, setCardMenuOpen] = useState(false);
@@ -130,14 +166,21 @@ export function CardsView({
   }, [focusedCardId, cards, onClearFocusedCard]);
 
   const banking = useMemo(
-    () => computeAllCardBanking(cards, transactions, cardStatements),
-    [cards, transactions, cardStatements]
+    () =>
+      computeAllCardBanking(
+        cards,
+        transactions,
+        cardStatements,
+        subscriptions,
+        budgetItems,
+        usdToMxnRate
+      ),
+    [cards, transactions, cardStatements, subscriptions, budgetItems, usdToMxnRate]
   );
 
   const bestCard = banking.find((b) => b.isBestCardToday) ?? null;
   const selectedBanking = banking.find((b) => b.card.id === selectedCardId) ?? banking[0] ?? null;
 
-  // Keep modal cycle references synced with latest computed state
   const activePaymentCycle: CardBillingCycleSummary | null = useMemo(() => {
     if (!selectedBanking || !paymentCycleKey) return null;
     return selectedBanking.history.find((h) => h.cycleKey === paymentCycleKey) ?? null;
@@ -168,6 +211,14 @@ export function CardsView({
 
   const openPaymentForCycle = (cycle: CardBillingCycleSummary) => {
     setPaymentCycleKey(cycle.cycleKey);
+  };
+
+  const handleSelectLinkedService = (svc: CycleLinkedService) => {
+    if (svc.subscription) {
+      onEditSubscription(svc.subscription.id);
+    } else if (svc.budgetItem) {
+      onEditFixedBudget(svc.budgetItem.id);
+    }
   };
 
   const getLastClosedStatusBadge = (cycle: CardBillingCycleSummary) => {
@@ -288,7 +339,7 @@ export function CardsView({
           </button>
         </div>
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-3.5">
           {/* Interactive Stacked Wallet Deck */}
           <div className="relative" role="tablist" aria-label="Tarjetas en Wallet">
             {banking.map((item, idx) => {
@@ -307,7 +358,10 @@ export function CardsView({
                     type="button"
                     role="tab"
                     aria-selected={isSelected}
-                    onClick={() => setSelectedCardId(item.card.id)}
+                    onClick={() => {
+                      setSelectedCardId(item.card.id);
+                      setServicesExpanded(false);
+                    }}
                     className={`w-full text-left rounded-[22px] transition-transform duration-300 cursor-pointer ${
                       isSelected ? 'scale-[1.005] my-2' : 'hover:-translate-y-1 active:scale-[0.99]'
                     }`}
@@ -350,6 +404,10 @@ export function CardsView({
                 : selectedBanking.utilizationPercent >= 50
                   ? 'var(--warning)'
                   : 'var(--accent)';
+
+            const linkedServices = openCycle.linkedServices;
+            const linkedServicesTotal = openCycle.linkedServicesTotal;
+            const absLastDelta = Math.abs(lastClosedCycle.statementDelta);
 
             return (
               <>
@@ -452,6 +510,67 @@ export function CardsView({
                         )}
                     </div>
 
+                    {/* Independent Comparison Line (when a manual bank statement exists) */}
+                    {lastClosedCycle.statement && (
+                      <div
+                        className="pt-2.5 space-y-0.5 text-[11.5px] leading-snug"
+                        style={{
+                          borderTop: '1px solid var(--border-hairline)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <p>
+                          Estado de cuenta:{' '}
+                          <Money
+                            amount={lastClosedCycle.cycleAmount}
+                            privacyMode={privacyMode}
+                            className="font-semibold text-[var(--text-primary)]"
+                          />
+                          {' · '}
+                          Rastreado por Money:{' '}
+                          <Money
+                            amount={lastClosedCycle.trackedTotal}
+                            privacyMode={privacyMode}
+                            className="font-semibold text-[var(--text-primary)]"
+                          />
+                          {lastClosedCycle.linkedSubscriptionsTotal > 0 && (
+                            <>
+                              {' '}
+                              (incluye{' '}
+                              <Money
+                                amount={lastClosedCycle.linkedSubscriptionsTotal}
+                                privacyMode={privacyMode}
+                                className="font-semibold"
+                              />{' '}
+                              en suscripciones)
+                            </>
+                          )}
+                        </p>
+                        {absLastDelta >= 0.5 && (
+                          <p
+                            style={{
+                              color:
+                                lastClosedCycle.statementDelta > 0
+                                  ? 'var(--warning)'
+                                  : 'var(--text-tertiary)',
+                            }}
+                          >
+                            {lastClosedCycle.statementDelta > 0 ? (
+                              <>
+                                +<Money amount={absLastDelta} privacyMode={privacyMode} /> en cargos
+                                no reflejados o recientes
+                              </>
+                            ) : (
+                              <>
+                                <Money amount={absLastDelta} privacyMode={privacyMode} /> sin
+                                desglosar en Money
+                              </>
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                     {/* Clean Direct Action: + Estado de cuenta */}
                     <div
                       className="pt-2.5 flex items-center justify-between gap-2"
@@ -463,9 +582,9 @@ export function CardsView({
                       >
                         {lastClosedCycle.statement
                           ? lastClosedCycle.statement.mode === 'override'
-                            ? 'Saldo exacto del banco cargado'
-                            : 'Estado manual sumado a gastos'
-                          : 'Calculado por tus movimientos'}
+                            ? 'Saldo oficial del banco'
+                            : 'Estado manual sumado'
+                          : 'Calculado por Money (gastos + servicios)'}
                       </span>
                       <button
                         type="button"
@@ -535,7 +654,8 @@ export function CardsView({
                         style={{ color: 'var(--text-tertiary)' }}
                       >
                         <span>
-                          {Math.round(selectedBanking.utilizationPercent)}% utilizado
+                          {Math.round(selectedBanking.utilizationPercent)}% utilizado · Corte{' '}
+                          {formatCycleDateShort(openCycle.dates.cutoffDate)}
                         </span>
                         <span>
                           Límite <Money amount={card.limit} privacyMode={privacyMode} />
@@ -543,44 +663,184 @@ export function CardsView({
                       </div>
                     </div>
 
-                    {/* Clean 3-column Real Debt Composition */}
+                    {/* Clean 4-Column Breakdown: Gastos · Suscripciones/Fijos · MSI · Disponible */}
                     <div
-                      className="grid grid-cols-3 gap-2 pt-3 text-[11px]"
+                      className="grid grid-cols-4 gap-1.5 pt-3 text-[10.5px]"
                       style={{ borderTop: '1px solid var(--border-hairline)' }}
                     >
                       <div className="min-w-0">
                         <span style={{ color: 'var(--text-tertiary)' }} className="block truncate">
-                          Cortes pend.
+                          Gastos
                         </span>
                         <Money
-                          amount={selectedBanking.unpaidClosedBalance}
+                          amount={selectedBanking.expensesBreakdown}
                           privacyMode={privacyMode}
-                          className="font-semibold text-[12.5px] mt-0.5 block truncate"
+                          className="font-semibold text-[11.5px] mt-0.5 block truncate"
                         />
                       </div>
                       <div className="min-w-0">
                         <span style={{ color: 'var(--text-tertiary)' }} className="block truncate">
-                          En curso ({formatCycleDateShort(openCycle.dates.cutoffDate)})
+                          Susc./Fijos
                         </span>
                         <Money
-                          amount={selectedBanking.openCycleAccumulated}
+                          amount={selectedBanking.servicesBreakdown}
                           privacyMode={privacyMode}
-                          className="font-semibold text-[12.5px] mt-0.5 block truncate"
+                          className="font-semibold text-[11.5px] mt-0.5 block truncate"
                         />
                       </div>
-                      <div className="min-w-0 text-right">
+                      <div className="min-w-0">
                         <span style={{ color: 'var(--text-tertiary)' }} className="block truncate">
-                          MSI vigentes
+                          MSI
                         </span>
                         <Money
                           amount={selectedBanking.remainingMsiBalance}
                           privacyMode={privacyMode}
-                          className="font-semibold text-[12.5px] mt-0.5 block truncate"
+                          className="font-semibold text-[11.5px] mt-0.5 block truncate"
+                        />
+                      </div>
+                      <div className="min-w-0 text-right">
+                        <span style={{ color: 'var(--text-tertiary)' }} className="block truncate">
+                          Disponible
+                        </span>
+                        <Money
+                          amount={selectedBanking.availableCredit}
+                          privacyMode={privacyMode}
+                          className="font-semibold text-[11.5px] mt-0.5 block truncate text-[var(--positive)]"
                         />
                       </div>
                     </div>
                   </div>
                 </article>
+
+                {/* Minimalist Expandable Linked Services Row (only when card has linked services) */}
+                {linkedServices.length > 0 && (
+                  <section className="surface-card rounded-[20px] overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setServicesExpanded((v) => !v)}
+                      aria-expanded={servicesExpanded}
+                      className="w-full px-4 py-3.5 flex items-center justify-between gap-2.5 text-left transition-opacity active:opacity-75 cursor-pointer"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[13.5px] font-semibold truncate">
+                          Servicios vinculados ({linkedServices.length}) ·{' '}
+                          <Money
+                            amount={linkedServicesTotal}
+                            privacyMode={privacyMode}
+                            className="font-bold tabular-nums"
+                          />
+                          <span
+                            className="text-[11.5px] font-normal"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            /mes
+                          </span>
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {/* Compact overlapping brand icons preview */}
+                        <div className="flex items-center -space-x-1.5">
+                          {linkedServices.slice(0, 4).map((svc) => (
+                            <span
+                              key={svc.id}
+                              className="inline-flex rounded-[7px] ring-2 ring-[var(--bg-surface)]"
+                            >
+                              {svc.subscription ? (
+                                <BrandLogo
+                                  name={svc.subscription.name}
+                                  brandColor={svc.subscription.color}
+                                  logoSlug={svc.subscription.logoSlug}
+                                  customLogoUrl={svc.subscription.customLogoUrl}
+                                  badgeText={svc.subscription.badgeText}
+                                  size="xs"
+                                />
+                              ) : (
+                                <CategoryIcon
+                                  category={svc.name}
+                                  size="sm"
+                                  customCategories={customCategories}
+                                  overrideColor={svc.budgetItem?.color}
+                                  overrideIcon={svc.budgetItem?.icon}
+                                />
+                              )}
+                            </span>
+                          ))}
+                        </div>
+
+                        <ChevronDown
+                          size={16}
+                          style={{ color: 'var(--text-tertiary)' }}
+                          className={`transition-transform duration-200 ${servicesExpanded ? 'rotate-180' : ''}`}
+                        />
+                      </div>
+                    </button>
+
+                    {servicesExpanded && (
+                      <ul
+                        className="hairline-list"
+                        style={{ borderTop: '1px solid var(--border-hairline)' }}
+                      >
+                        {linkedServices.map((svc) => {
+                          const pill = getLinkedServiceStatusPill(svc);
+                          return (
+                            <li key={svc.id}>
+                              <button
+                                type="button"
+                                onClick={() => handleSelectLinkedService(svc)}
+                                className="w-full px-4 py-3 flex items-center gap-3 text-left transition-opacity active:opacity-70 cursor-pointer"
+                              >
+                                {svc.subscription ? (
+                                  <BrandLogo
+                                    name={svc.subscription.name}
+                                    brandColor={svc.subscription.color}
+                                    logoSlug={svc.subscription.logoSlug}
+                                    customLogoUrl={svc.subscription.customLogoUrl}
+                                    badgeText={svc.subscription.badgeText}
+                                    size="sm"
+                                  />
+                                ) : (
+                                  <CategoryIcon
+                                    category={svc.name}
+                                    size="sm"
+                                    customCategories={customCategories}
+                                    overrideColor={svc.budgetItem?.color}
+                                    overrideIcon={svc.budgetItem?.icon}
+                                  />
+                                )}
+
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-[13.5px] font-semibold truncate">{svc.name}</p>
+                                  <p
+                                    className="text-[11.5px] mt-0.5 truncate"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    {svc.kind === 'fixed' ? 'Gasto fijo · ' : ''}
+                                    Día {svc.billingDay} · {formatCycleDateShort(svc.chargeDate)}
+                                  </p>
+                                </div>
+
+                                <div className="text-right shrink-0">
+                                  <Money
+                                    amount={svc.amountMxn}
+                                    privacyMode={privacyMode}
+                                    className="text-[13.5px] font-semibold tabular-nums block"
+                                  />
+                                  <span
+                                    className="inline-block mt-0.5 text-[10px] font-semibold px-2 py-0.5 rounded-full whitespace-nowrap"
+                                    style={{ backgroundColor: pill.bg, color: pill.color }}
+                                  >
+                                    {pill.label}
+                                  </span>
+                                </div>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </section>
+                )}
 
                 {/* Active MSI Section (collapses to 1 subtle line when 0 active plans) */}
                 {selectedCardMsi.length === 0 ? (
@@ -858,6 +1118,7 @@ export function CardsView({
           })
         }
         onEditTransaction={onEditTransaction}
+        onSelectLinkedService={handleSelectLinkedService}
       />
 
       {/* Create / Edit Card Modal */}

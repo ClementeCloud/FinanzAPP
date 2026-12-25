@@ -2,6 +2,7 @@ import { Check, Plus, Repeat, Users } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { PriceIncreaseAlert } from '../lib/catalogSync';
 import type { CreditCard, StreamingCatalog, Subscription } from '../types/finance';
+import { getSubscriptionTimingBadge } from '../utils/cardBilling';
 import {
   getDaysUntilTrialEnd,
   getSubscriptionGrossMonthlyMxn,
@@ -182,6 +183,7 @@ export function SubscriptionsSection({
                 ? cardMap.get(subscription.paymentMethodId)
                 : undefined;
             const trialDaysLeft = getDaysUntilTrialEnd(subscription);
+            const timingBadge = getSubscriptionTimingBadge(subscription, card);
             const isUsd = subscription.currency === 'USD';
             const isShared = Boolean(
               subscription.isShared && subscription.splitCount && subscription.splitCount > 1
@@ -227,9 +229,28 @@ export function SubscriptionsSection({
                         size="md"
                       />
                       <div className="min-w-0 flex-1">
-                        <p className="text-[14.5px] font-semibold leading-snug break-words">
-                          {subscription.name}
-                        </p>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <p className="text-[14.5px] font-semibold leading-snug break-words">
+                            {subscription.name}
+                          </p>
+                          {timingBadge && (
+                            <span
+                              className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full whitespace-nowrap shrink-0"
+                              style={{
+                                backgroundColor:
+                                  timingBadge.tone === 'recent'
+                                    ? 'var(--accent-soft)'
+                                    : 'var(--warning-soft)',
+                                color:
+                                  timingBadge.tone === 'recent'
+                                    ? 'var(--accent)'
+                                    : 'var(--warning)',
+                              }}
+                            >
+                              {timingBadge.label}
+                            </span>
+                          )}
+                        </div>
                         <p
                           className="text-[12px] truncate mt-0.5"
                           style={{ color: 'var(--text-secondary)' }}

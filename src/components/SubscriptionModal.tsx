@@ -772,8 +772,18 @@ export function SubscriptionModal({
                 className="block text-[12px] font-medium mb-2"
                 style={{ color: 'var(--text-secondary)' }}
               >
-                Se carga a
+                Tarjeta / Cuenta asignada
               </span>
+              {paymentMethodId !== 'debit' && !cards.some((c) => c.id === paymentMethodId) && (
+                <p
+                  role="alert"
+                  className="text-[11.5px] font-medium px-3 py-2 rounded-[11px] mb-2"
+                  style={{ backgroundColor: 'var(--warning-soft)', color: 'var(--warning)' }}
+                >
+                  La tarjeta vinculada anteriormente ya no existe. Selecciona tu tarjeta actual para
+                  enlazar este servicio a su corte.
+                </p>
+              )}
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
@@ -819,6 +829,9 @@ export function SubscriptionModal({
                   );
                 })}
               </div>
+              <p className="text-[11px] mt-1.5" style={{ color: 'var(--text-tertiary)' }}>
+                Se sumará automáticamente al ciclo de corte de la tarjeta elegida.
+              </p>
             </div>
           </div>
 

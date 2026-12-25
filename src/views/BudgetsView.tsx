@@ -7,7 +7,7 @@ import {
   SlidersHorizontal,
   Target,
 } from 'lucide-react';
-import { useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { BudgetFormModal, type BudgetSavePayload } from '../components/BudgetFormModal';
 import { CategoryIcon } from '../components/CategoryIcon';
 import { Money } from '../components/Money';
@@ -41,6 +41,8 @@ interface BudgetsViewProps {
   onChangeSegment: (segment: BudgetsSubView) => void;
   focusedSubscriptionId?: string | null;
   onClearFocusedSubscription?: () => void;
+  focusedBudgetId?: string | null;
+  onClearFocusedBudget?: () => void;
   onSaveBudgetItem: (payload: BudgetSavePayload, existingId?: string) => void;
   onDeleteBudgetItem: (id: string) => void;
   onRegisterFixedPayment: (budget: BudgetItem, amount: number) => Promise<boolean>;
@@ -101,6 +103,8 @@ export function BudgetsView({
   onChangeSegment,
   focusedSubscriptionId,
   onClearFocusedSubscription,
+  focusedBudgetId,
+  onClearFocusedBudget,
   onSaveBudgetItem,
   onDeleteBudgetItem,
   onRegisterFixedPayment,
@@ -116,6 +120,16 @@ export function BudgetsView({
   const [formOpen, setFormOpen] = useState(false);
   const [editingBudget, setEditingBudget] = useState<BudgetItem | null>(null);
   const [openCardId, setOpenCardId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!focusedBudgetId) return;
+    const target = budgetItems.find((b) => b.id === focusedBudgetId);
+    if (target) {
+      setEditingBudget(target);
+      setFormOpen(true);
+    }
+    onClearFocusedBudget?.();
+  }, [focusedBudgetId, budgetItems, onClearFocusedBudget]);
 
   const presupuestosTabRef = useRef<HTMLButtonElement>(null);
   const suscripcionesTabRef = useRef<HTMLButtonElement>(null);
@@ -699,6 +713,14 @@ export function BudgetsView({
                                       {item.dueDay
                                         ? `Día límite: ${item.dueDay} del mes`
                                         : 'Apartado fijo mensual'}
+                                      {item.paymentMethodId &&
+                                        item.paymentMethodId !== 'debit' &&
+                                        (() => {
+                                          const linkedCard = cards.find(
+                                            (c) => c.id === item.paymentMethodId
+                                          );
+                                          return linkedCard ? ` · ${linkedCard.name}` : '';
+                                        })()}
                                     </p>
                                   </div>
                                 </div>
@@ -968,6 +990,7 @@ export function BudgetsView({
       <BudgetFormModal
         open={formOpen}
         onClose={() => setFormOpen(false)}
+        cards={cards}
         editingBudget={editingBudget}
         editingFixedPaid={editingFixedPaid}
         existingBudgets={budgetItems}

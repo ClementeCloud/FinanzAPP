@@ -40,13 +40,19 @@ import type {
   TabId,
   Transaction,
 } from './types/finance';
-import { computeAllCardBanking } from './utils/cardBilling';
+import {
+  computeAllCardBanking,
+  formatCycleDateShort,
+  getRecentSubscriptionCharges,
+} from './utils/cardBilling';
 import {
   computeCardRadar,
   getExpiringTrials,
+  getNextDayOccurrence,
+  getSubscriptionGrossMonthlyMxn,
   getSubscriptionSchedule,
 } from './utils/creditRadar';
-import { toISODate } from './utils/format';
+import { formatMXN, toISODate } from './utils/format';
 import {
   downloadIcsFile,
   generateAllRemindersIcs,
@@ -117,6 +123,7 @@ export default function App() {
   const [budgetsSegment, setBudgetsSegment] = useState<BudgetsSubView>('presupuestos');
   const [focusedCardId, setFocusedCardId] = useState<string | null>(null);
   const [focusedSubscriptionId, setFocusedSubscriptionId] = useState<string | null>(null);
+  const [focusedBudgetId, setFocusedBudgetId] = useState<string | null>(null);
   const [quickEntryOpen, setQuickEntryOpen] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -202,6 +209,11 @@ export default function App() {
     [state.subscriptions]
   );
 
+  const recentSubscriptionCharges = useMemo(
+    () => getRecentSubscriptionCharges(state.subscriptions, state.cards, usdToMxnRate),
+    [state.subscriptions, state.cards, usdToMxnRate]
+  );
+
   const upcomingCardDues = useMemo(() => {
     const radar = computeCardRadar(
       state.cards,
@@ -210,10 +222,14 @@ export default function App() {
       usdToMxnRate
     );
     const bankingByCard = new Map(
-      computeAllCardBanking(state.cards, state.transactions, state.cardStatements).map((b) => [
-        b.card.id,
-        b,
-      ])
+      computeAllCardBanking(
+        state.cards,
+        state.transactions,
+        state.cardStatements,
+        state.subscriptions,
+        state.budgetItems,
+        usdToMxnRate
+      ).map((b) => [b.card.id, b])
     );
 
     return radar
@@ -233,10 +249,18 @@ export default function App() {
       })
       .filter((item): item is NonNullable<typeof item> => item !== null && item.daysUntilPayment <= 7)
       .sort((a, b) => a.daysUntilPayment - b.daysUntilPayment);
-  }, [state.cards, state.transactions, state.subscriptions, state.cardStatements, usdToMxnRate]);
+  }, [
+    state.cards,
+    state.transactions,
+    state.subscriptions,
+    state.budgetItems,
+    state.cardStatements,
+    usdToMxnRate,
+  ]);
 
   const notificationCount =
     priceAlerts.length +
+    recentSubscriptionCharges.length +
     upcomingSubs.length +
     expiringTrials.length +
     upcomingCardDues.length;
@@ -676,8 +700,11 @@ export default function App() {
           <CardsView
             cards={state.cards}
             transactions={state.transactions}
+            subscriptions={state.subscriptions}
+            budgetItems={state.budgetItems}
             cardStatements={state.cardStatements}
             customCategories={state.customCategories}
+            usdToMxnRate={usdToMxnRate}
             privacyMode={privacyMode}
             focusedCardId={focusedCardId}
             onClearFocusedCard={() => setFocusedCardId(null)}
@@ -718,6 +745,16 @@ export default function App() {
               showToast('Estado manual eliminado');
             }}
             onEditTransaction={openEditTransaction}
+            onEditSubscription={(subscriptionId) => {
+              setBudgetsSegment('suscripciones');
+              setFocusedSubscriptionId(subscriptionId);
+              setActiveTab('presupuestos');
+            }}
+            onEditFixedBudget={(budgetId) => {
+              setBudgetsSegment('presupuestos');
+              setFocusedBudgetId(budgetId);
+              setActiveTab('presupuestos');
+            }}
             onOpenImport={() => openSpreadsheetImport('cards')}
             onExportCard={(card) => handleExportCard(card, false)}
           />
@@ -738,6 +775,8 @@ export default function App() {
             onChangeSegment={setBudgetsSegment}
             focusedSubscriptionId={focusedSubscriptionId}
             onClearFocusedSubscription={() => setFocusedSubscriptionId(null)}
+            focusedBudgetId={focusedBudgetId}
+            onClearFocusedBudget={() => setFocusedBudgetId(null)}
             onSaveBudgetItem={async (payload, existingId) => {
               const ok = await saveBudgetItem(payload, existingId);
               if (ok) {
@@ -772,14 +811,31 @@ export default function App() {
                 description: `Pago fijo: ${budget.category}`,
                 category: budget.category,
                 date: toISODate(new Date()),
-                paymentMethodId: 'debit',
+                paymentMethodId: budget.paymentMethodId || 'debit',
               });
               if (ok) showToast(`Pago de ${budget.category} registrado`);
               return ok;
             }}
             onAddSubscription={async (sub) => {
               const ok = await addSubscription(sub);
-              if (ok) showToast('Suscripción agregada');
+              if (ok) {
+                const linkedCard =
+                  sub.paymentMethodId !== 'debit'
+                    ? state.cards.find((c) => c.id === sub.paymentMethodId)
+                    : undefined;
+                if (linkedCard) {
+                  const monthlyMxn = getSubscriptionGrossMonthlyMxn(
+                    { ...sub, id: 'preview' },
+                    usdToMxnRate
+                  );
+                  const nextDate = getNextDayOccurrence(sub.billingDay);
+                  showToast(
+                    `Se sumará ${formatMXN(monthlyMxn)} a ${linkedCard.name} (próximo cobro: ${formatCycleDateShort(nextDate)})`
+                  );
+                } else {
+                  showToast('Suscripción agregada');
+                }
+              }
             }}
             onUpdateSubscription={async (sub) => {
               const ok = await updateSubscription(sub);
@@ -956,6 +1012,7 @@ export default function App() {
         open={notificationsOpen}
         onClose={() => setNotificationsOpen(false)}
         priceAlerts={priceAlerts}
+        recentCharges={recentSubscriptionCharges}
         upcomingSubs={upcomingSubs}
         expiringTrials={expiringTrials}
         upcomingCardDues={upcomingCardDues}

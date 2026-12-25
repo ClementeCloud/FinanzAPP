@@ -46,8 +46,16 @@ export function OverviewView({
   );
 
   const banking = useMemo(
-    () => computeAllCardBanking(cards, transactions, cardStatements),
-    [cards, transactions, cardStatements]
+    () =>
+      computeAllCardBanking(
+        cards,
+        transactions,
+        cardStatements,
+        subscriptions,
+        budgetItems,
+        usdToMxnRate
+      ),
+    [cards, transactions, cardStatements, subscriptions, budgetItems, usdToMxnRate]
   );
 
   const cardsCutoffSummary = useMemo(() => {
