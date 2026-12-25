@@ -32,6 +32,7 @@ export function createEmptyState(): FinanceState {
     budgetItems: [],
     customCategories: [],
     subscriptions: [],
+    cardStatements: [],
   };
 }
 
@@ -410,5 +411,6 @@ export function createSeedState(ref: Date = new Date()): FinanceState {
     budgetItems: [],
     customCategories: [],
     subscriptions,
+    cardStatements: [],
   };
 }

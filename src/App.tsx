@@ -40,6 +40,7 @@ import type {
   TabId,
   Transaction,
 } from './types/finance';
+import { computeAllCardBanking } from './utils/cardBilling';
 import {
   computeCardRadar,
   getExpiringTrials,
@@ -52,7 +53,6 @@ import {
   generateCardIcs,
   generateSubscriptionIcs,
   generateTrialCancelIcs,
-  loadExportedCalendarUids,
   loadReminderPreferences,
   markCalendarUidsExported,
   saveReminderPreferences,
@@ -92,6 +92,7 @@ export default function App() {
     addTransactionsBulk,
     updateTransaction,
     deleteTransaction,
+    restoreTransaction,
     addCard,
     addCardsBulk,
     updateCard,
@@ -103,6 +104,10 @@ export default function App() {
     saveBudgetItem,
     deleteBudgetItem,
     restoreBudgetItem,
+    saveCardStatement,
+    recordCardStatementPayment,
+    markCardStatementStatus,
+    deleteCardStatement,
     importState,
     loadSeedData,
     resetAllData,
@@ -125,9 +130,6 @@ export default function App() {
   );
 
   const [reminderPrefs, setReminderPrefs] = useState<ReminderPreferences>(loadReminderPreferences);
-  const [exportedCalendarUids, setExportedCalendarUids] = useState<Set<string>>(
-    loadExportedCalendarUids
-  );
 
   // Mexico Streaming Catalog + Remote URL + USD->MXN Exchange Rate
   const [catalog, setCatalog] = useState<StreamingCatalog | null>(loadCachedCatalog);
@@ -200,13 +202,38 @@ export default function App() {
     [state.subscriptions]
   );
 
-  const upcomingCardDues = useMemo(
-    () =>
-      computeCardRadar(state.cards, state.transactions, state.subscriptions, usdToMxnRate)
-        .filter((item) => item.daysUntilPayment <= 7)
-        .sort((a, b) => a.daysUntilPayment - b.daysUntilPayment),
-    [state.cards, state.transactions, state.subscriptions, usdToMxnRate]
-  );
+  const upcomingCardDues = useMemo(() => {
+    const radar = computeCardRadar(
+      state.cards,
+      state.transactions,
+      state.subscriptions,
+      usdToMxnRate
+    );
+    const bankingByCard = new Map(
+      computeAllCardBanking(state.cards, state.transactions, state.cardStatements).map((b) => [
+        b.card.id,
+        b,
+      ])
+    );
+
+    return radar
+      .map((item) => {
+        const bank = bankingByCard.get(item.card.id);
+        if (!bank) return item;
+        const last = bank.lastClosedCycle;
+        if (last.status === 'paid' || last.status === 'empty') {
+          return null;
+        }
+        return {
+          ...item,
+          nextPaymentDate: last.dates.dueDate,
+          daysUntilPayment: Math.max(0, last.daysUntilDue),
+          totalDueThisMonth: last.remainingToPay,
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null && item.daysUntilPayment <= 7)
+      .sort((a, b) => a.daysUntilPayment - b.daysUntilPayment);
+  }, [state.cards, state.transactions, state.subscriptions, state.cardStatements, usdToMxnRate]);
 
   const notificationCount =
     priceAlerts.length +
@@ -317,7 +344,7 @@ export default function App() {
       return;
     }
     downloadIcsFile(bundle.content, 'money-recordatorios.ics');
-    setExportedCalendarUids(markCalendarUidsExported(bundle.uids));
+    markCalendarUidsExported(bundle.uids);
     showToast(
       `Exportados ${bundle.eventCount} eventos · Toca "Agregar todos" al abrir Calendario en tu iPhone`
     );
@@ -341,11 +368,11 @@ export default function App() {
       'Recordatorios · Money'
     );
     if (result === 'shared') {
-      setExportedCalendarUids(markCalendarUidsExported(bundle.uids));
+      markCalendarUidsExported(bundle.uids);
       showToast('Listo · Toca "Agregar todos" cuando se abra Calendario en tu iPhone');
     } else if (result === 'unsupported') {
       downloadIcsFile(bundle.content, 'money-recordatorios.ics');
-      setExportedCalendarUids(markCalendarUidsExported(bundle.uids));
+      markCalendarUidsExported(bundle.uids);
       showToast('Archivo .ics descargado · Toca "Agregar todos" al abrir Calendario');
     }
   }, [state.cards, state.transactions, state.subscriptions, reminderPrefs, usdToMxnRate, showToast]);
@@ -360,7 +387,7 @@ export default function App() {
         { dueOnly, usdToMxnRate }
       );
       downloadIcsFile(bundle.content, `tarjeta-${slugifyFilename(card.name)}.ics`);
-      setExportedCalendarUids(markCalendarUidsExported(bundle.uids));
+      markCalendarUidsExported(bundle.uids);
       showToast(
         `${card.name} exportada · Toca "Agregar todos" cuando se abra Calendario en tu iPhone`
       );
@@ -372,7 +399,7 @@ export default function App() {
     (sub: Subscription) => {
       const bundle = generateSubscriptionIcs(sub, state.cards, reminderPrefs);
       downloadIcsFile(bundle.content, `suscripcion-${slugifyFilename(sub.name)}.ics`);
-      setExportedCalendarUids(markCalendarUidsExported(bundle.uids));
+      markCalendarUidsExported(bundle.uids);
       showToast(`${sub.name} exportada · Toca "Agregar todos" cuando se abra Calendario en tu iPhone`);
     },
     [state.cards, reminderPrefs, showToast]
@@ -382,7 +409,7 @@ export default function App() {
     (sub: Subscription) => {
       const bundle = generateTrialCancelIcs(sub, reminderPrefs);
       downloadIcsFile(bundle.content, `cancelar-prueba-${slugifyFilename(sub.name)}.ics`);
-      setExportedCalendarUids(markCalendarUidsExported(bundle.uids));
+      markCalendarUidsExported(bundle.uids);
       showToast(
         `Aviso 48h antes para ${sub.name} listo · Toca "Agregar todos" en Calendario iPhone`
       );
@@ -405,6 +432,22 @@ export default function App() {
   const openSpreadsheetImport = (target: ImportTargetMode = 'transactions') => {
     setImportTarget(target);
     setImportOpen(true);
+  };
+
+  const handleDeleteTransactionWithUndo = (id: string) => {
+    const txs = state.transactions;
+    const index = txs.findIndex((t) => t.id === id);
+    const removed = index >= 0 ? txs[index] : null;
+    void deleteTransaction(id);
+    if (removed) {
+      setToast(null);
+      setUndoToast({
+        message: `${removed.description} eliminado`,
+        onUndo: () => {
+          void restoreTransaction(removed, index);
+        },
+      });
+    }
   };
 
   const handleDeleteSubscriptionWithUndo = (id: string) => {
@@ -598,27 +641,22 @@ export default function App() {
             transactions={state.transactions}
             cards={state.cards}
             subscriptions={state.subscriptions}
-            customCategories={state.customCategories}
+            budgetItems={state.budgetItems}
+            cardStatements={state.cardStatements}
             usdToMxnRate={usdToMxnRate}
-            priceAlerts={priceAlerts}
             privacyMode={privacyMode}
-            exportedCalendarUids={exportedCalendarUids}
             onNavigate={(tab) => {
               if (tab === 'presupuestos') setBudgetsSegment('presupuestos');
               setActiveTab(tab);
+            }}
+            onOpenCard={(cardId) => {
+              setFocusedCardId(cardId);
+              setActiveTab('tarjetas');
             }}
             onOpenSubscriptions={() => {
               setBudgetsSegment('suscripciones');
               setActiveTab('presupuestos');
             }}
-            onEditTransaction={openEditTransaction}
-            onOpenQuickEntry={openNewTransaction}
-            onOpenReminders={() => setRemindersOpen(true)}
-            onExportCardDue={(card) => handleExportCard(card, true)}
-            onExportSubscription={handleExportSubscription}
-            onAcceptNewPrice={handleAcceptNewPrice}
-            onKeepCurrentPrice={handleKeepCurrentPrice}
-            onMarkForCancel={handleMarkForCancel}
           />
         )}
 
@@ -629,10 +667,7 @@ export default function App() {
             customCategories={state.customCategories}
             privacyMode={privacyMode}
             onEditTransaction={openEditTransaction}
-            onDeleteTransaction={async (id) => {
-              const ok = await deleteTransaction(id);
-              if (ok) showToast('Movimiento eliminado');
-            }}
+            onDeleteTransaction={handleDeleteTransactionWithUndo}
             onOpenImport={() => openSpreadsheetImport('transactions')}
           />
         )}
@@ -641,9 +676,8 @@ export default function App() {
           <CardsView
             cards={state.cards}
             transactions={state.transactions}
-            subscriptions={state.subscriptions}
+            cardStatements={state.cardStatements}
             customCategories={state.customCategories}
-            usdToMxnRate={usdToMxnRate}
             privacyMode={privacyMode}
             focusedCardId={focusedCardId}
             onClearFocusedCard={() => setFocusedCardId(null)}
@@ -658,6 +692,30 @@ export default function App() {
             onDeleteCard={async (id) => {
               const ok = await deleteCard(id);
               if (ok) showToast('Tarjeta eliminada');
+            }}
+            onSaveCardStatement={(payload) => {
+              saveCardStatement(payload);
+              showToast('Estado de cuenta guardado');
+            }}
+            onRecordCardPayment={(params) => {
+              const updated = recordCardStatementPayment(params);
+              showToast(
+                updated.status === 'paid'
+                  ? 'Corte marcado como pagado'
+                  : 'Pago parcial registrado'
+              );
+            }}
+            onMarkCycleStatus={(params) => {
+              markCardStatementStatus(params);
+              showToast(
+                params.status === 'paid'
+                  ? 'Periodo marcado como pagado'
+                  : 'Periodo marcado como pendiente'
+              );
+            }}
+            onDeleteCardStatement={(cardId, cycleKey) => {
+              deleteCardStatement(cardId, cycleKey);
+              showToast('Estado manual eliminado');
             }}
             onEditTransaction={openEditTransaction}
             onOpenImport={() => openSpreadsheetImport('cards')}

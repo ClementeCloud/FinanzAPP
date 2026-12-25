@@ -1,44 +1,83 @@
 import {
-  CalendarClock,
   CalendarPlus,
+  CheckCircle2,
+  ChevronRight,
   CreditCard as CardIcon,
   Eye,
   EyeOff,
   FileSpreadsheet,
+  FileText,
   Layers,
+  MoreHorizontal,
   Pencil,
   Plus,
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { ActionSheetDialog } from '../components/ActionSheetDialog';
+import { CardCycleDetailModal } from '../components/CardCycleDetailModal';
 import { CardFormModal } from '../components/CardFormModal';
-import { CategoryIcon } from '../components/CategoryIcon';
+import { CardPaymentModal } from '../components/CardPaymentModal';
+import { CardStatementModal } from '../components/CardStatementModal';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Money } from '../components/Money';
 import { WalletCardFace } from '../components/WalletCardFace';
-import { resolveCardTemplate } from '../data/bankTemplates';
 import type {
+  CardStatement,
+  CardStatementMode,
+  CardStatementStatus,
   CreditCard,
   CustomCategoryItem,
-  Subscription,
   Transaction,
 } from '../types/finance';
-import { computeCardRadar, getActiveMsiForMonth } from '../utils/creditRadar';
-import { formatShortDate, getMonthKey } from '../utils/format';
+import {
+  computeAllCardBanking,
+  formatCycleDateShort,
+  formatCycleDateWithYear,
+  type CardBillingCycleSummary,
+} from '../utils/cardBilling';
 
 interface CardsViewProps {
   cards: CreditCard[];
   transactions: Transaction[];
-  subscriptions: Subscription[];
+  cardStatements: CardStatement[];
   customCategories?: CustomCategoryItem[];
-  usdToMxnRate: number;
   privacyMode: boolean;
   focusedCardId?: string | null;
   onClearFocusedCard?: () => void;
   onAddCard: (card: Omit<CreditCard, 'id'>, localImageDataUrl?: string | null) => void;
   onUpdateCard: (card: CreditCard, localImageDataUrl?: string | null) => void;
   onDeleteCard: (id: string) => void;
+  onSaveCardStatement: (payload: {
+    cardId: string;
+    cycleKey: string;
+    cutoffDate: string;
+    dueDate: string;
+    statementAmount: number;
+    mode: CardStatementMode;
+    status: CardStatementStatus;
+    paidAmount?: number;
+    note?: string;
+  }) => void;
+  onRecordCardPayment: (params: {
+    cardId: string;
+    cycleKey: string;
+    cutoffDate: string;
+    dueDate: string;
+    effectiveCycleAmount: number;
+    paymentAmount: number;
+    markFullyPaid: boolean;
+  }) => void;
+  onMarkCycleStatus: (params: {
+    cardId: string;
+    cycleKey: string;
+    cutoffDate: string;
+    dueDate: string;
+    effectiveCycleAmount: number;
+    status: CardStatementStatus;
+  }) => void;
+  onDeleteCardStatement: (cardId: string, cycleKey: string) => void;
   onEditTransaction: (tx: Transaction) => void;
   onOpenImport: () => void;
   onExportCard: (card: CreditCard) => void;
@@ -47,15 +86,18 @@ interface CardsViewProps {
 export function CardsView({
   cards,
   transactions,
-  subscriptions,
+  cardStatements,
   customCategories = [],
-  usdToMxnRate,
   privacyMode,
   focusedCardId,
   onClearFocusedCard,
   onAddCard,
   onUpdateCard,
   onDeleteCard,
+  onSaveCardStatement,
+  onRecordCardPayment,
+  onMarkCycleStatus,
+  onDeleteCardStatement,
   onEditTransaction,
   onOpenImport,
   onExportCard,
@@ -64,6 +106,13 @@ export function CardsView({
   const [editingCard, setEditingCard] = useState<CreditCard | null>(null);
   const [deletingCard, setDeletingCard] = useState<CreditCard | null>(null);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(() => cards[0]?.id ?? null);
+
+  // iOS Action Sheet & Banking Modals
+  const [cardMenuOpen, setCardMenuOpen] = useState(false);
+  const [statementModalOpen, setStatementModalOpen] = useState(false);
+  const [statementInitialCycleKey, setStatementInitialCycleKey] = useState<string | null>(null);
+  const [paymentCycleKey, setPaymentCycleKey] = useState<string | null>(null);
+  const [detailCycleKey, setDetailCycleKey] = useState<string | null>(null);
 
   useEffect(() => {
     if (cards.length === 0) {
@@ -80,22 +129,27 @@ export function CardsView({
     }
   }, [focusedCardId, cards, onClearFocusedCard]);
 
-  const currentMonthKey = getMonthKey(new Date());
-  const radar = computeCardRadar(cards, transactions, subscriptions, usdToMxnRate);
-  const bestCard = radar.find((r) => r.isBestCardToday) ?? null;
-  const activeMsi = getActiveMsiForMonth(transactions, cards, currentMonthKey);
+  const banking = useMemo(
+    () => computeAllCardBanking(cards, transactions, cardStatements),
+    [cards, transactions, cardStatements]
+  );
 
-  const totalMonthlyMsi = activeMsi.reduce((sum, item) => sum + item.monthlyAmount, 0);
-  const totalRemainingMsi = activeMsi.reduce((sum, item) => sum + item.remainingBalance, 0);
+  const bestCard = banking.find((b) => b.isBestCardToday) ?? null;
+  const selectedBanking = banking.find((b) => b.card.id === selectedCardId) ?? banking[0] ?? null;
 
-  const selectedMetrics = radar.find((r) => r.card.id === selectedCardId) ?? radar[0] ?? null;
+  // Keep modal cycle references synced with latest computed state
+  const activePaymentCycle: CardBillingCycleSummary | null = useMemo(() => {
+    if (!selectedBanking || !paymentCycleKey) return null;
+    return selectedBanking.history.find((h) => h.cycleKey === paymentCycleKey) ?? null;
+  }, [selectedBanking, paymentCycleKey]);
 
-  const selectedCardRecentTx = selectedMetrics
-    ? transactions
-        .filter((tx) => tx.paymentMethodId === selectedMetrics.card.id)
-        .sort((a, b) => b.date.localeCompare(a.date))
-        .slice(0, 4)
-    : [];
+  const activeDetailCycle: CardBillingCycleSummary | null = useMemo(() => {
+    if (!selectedBanking || !detailCycleKey) return null;
+    return selectedBanking.history.find((h) => h.cycleKey === detailCycleKey) ?? null;
+  }, [selectedBanking, detailCycleKey]);
+
+  const selectedCardMsi = selectedBanking?.openCycle.msiInstallments ?? [];
+  const selectedCardMonthlyMsi = selectedBanking?.openCycleMsiDue ?? 0;
 
   const openNewCard = () => {
     setEditingCard(null);
@@ -107,81 +161,126 @@ export function CardsView({
     setFormOpen(true);
   };
 
+  const openStatementForCycle = (cycleKey?: string) => {
+    setStatementInitialCycleKey(cycleKey ?? null);
+    setStatementModalOpen(true);
+  };
+
+  const openPaymentForCycle = (cycle: CardBillingCycleSummary) => {
+    setPaymentCycleKey(cycle.cycleKey);
+  };
+
+  const getLastClosedStatusBadge = (cycle: CardBillingCycleSummary) => {
+    if (cycle.status === 'paid') {
+      return { label: 'Pagado', bg: 'var(--positive-soft)', color: 'var(--positive)' };
+    }
+    if (cycle.status === 'empty') {
+      return { label: 'Sin saldo al corte', bg: 'var(--bg-grouped)', color: 'var(--text-secondary)' };
+    }
+    if (cycle.daysUntilDue < 0) {
+      return { label: 'Vencido', bg: 'var(--danger-soft)', color: 'var(--danger)' };
+    }
+    if (cycle.daysUntilDue <= 3) {
+      return { label: 'Pendiente', bg: 'var(--danger-soft)', color: 'var(--danger)' };
+    }
+    return { label: 'Pendiente', bg: 'var(--warning-soft)', color: 'var(--warning)' };
+  };
+
+  const getHistoryStatusBadge = (cycle: CardBillingCycleSummary) => {
+    if (cycle.status === 'open') {
+      return { label: 'En curso', bg: 'var(--accent-soft)', color: 'var(--accent)' };
+    }
+    if (cycle.status === 'paid') {
+      return { label: 'Pagado', bg: 'var(--positive-soft)', color: 'var(--positive)' };
+    }
+    if (cycle.status === 'empty') {
+      return { label: 'Sin saldo', bg: 'var(--bg-grouped)', color: 'var(--text-secondary)' };
+    }
+    return {
+      label: 'Por pagar',
+      bg: cycle.daysUntilDue <= 3 ? 'var(--danger-soft)' : 'var(--warning-soft)',
+      color: cycle.daysUntilDue <= 3 ? 'var(--danger)' : 'var(--warning)',
+    };
+  };
+
   return (
     <div className="space-y-4 tab-enter">
-      {/* Best Card to Use Today Highlight */}
-      {bestCard && (
-        <section
-          className="rounded-[22px] p-4"
+      {/* Compact Best Card Highlight */}
+      {bestCard && cards.length > 1 && (
+        <button
+          type="button"
+          onClick={() => setSelectedCardId(bestCard.card.id)}
+          className="w-full rounded-[18px] px-3.5 py-3 flex items-center gap-3 text-left transition-transform active:scale-[0.99] cursor-pointer"
           style={{
             backgroundColor: 'var(--positive-soft)',
-            border: '1px solid rgba(48, 209, 88, 0.28)',
+            border: '1px solid rgba(48, 209, 88, 0.24)',
           }}
         >
-          <div className="flex items-start gap-3">
-            <span
-              className="h-10 w-10 rounded-[13px] flex items-center justify-center shrink-0"
-              style={{ backgroundColor: 'var(--positive)', color: '#05220D' }}
-            >
-              <Sparkles size={19} strokeWidth={2.3} />
-            </span>
-            <div className="min-w-0 flex-1">
-              <span
-                className="text-[11px] font-bold uppercase tracking-[0.06em]"
-                style={{ color: 'var(--positive)' }}
-              >
-                Mejor tarjeta para usar hoy
-              </span>
-              <p className="text-[16px] font-bold mt-0.5 truncate">
-                {bestCard.card.name}{' '}
-                <span className="text-[13px] font-normal" style={{ color: 'var(--text-secondary)' }}>
-                  · {bestCard.card.bank}
-                </span>
-              </p>
-              <p className="text-[12.5px] leading-snug mt-1" style={{ color: 'var(--text-secondary)' }}>
-                {bestCard.daysSinceCutoff === 0
-                  ? 'Corta hoy'
-                  : bestCard.daysSinceCutoff === 1
-                    ? 'Cortó ayer'
-                    : `Cortó hace ${bestCard.daysSinceCutoff} días`}
-                {' · '}
-                <strong style={{ color: 'var(--text-primary)' }}>
-                  {bestCard.financingDaysIfBoughtToday} días
-                </strong>{' '}
-                sin intereses antes de pagar.
-              </p>
-            </div>
+          <span
+            className="h-8 w-8 rounded-[10px] flex items-center justify-center shrink-0"
+            style={{ backgroundColor: 'var(--positive)', color: '#05220D' }}
+          >
+            <Sparkles size={16} strokeWidth={2.3} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-[12.5px] font-semibold truncate">
+              Mejor hoy: <span>{bestCard.card.name}</span>
+            </p>
+            <p className="text-[11.5px] truncate" style={{ color: 'var(--text-secondary)' }}>
+              {bestCard.financingDaysIfBoughtToday} días sin intereses antes de pagar
+            </p>
           </div>
-        </section>
+          <ChevronRight size={16} style={{ color: 'var(--positive)' }} className="shrink-0" />
+        </button>
       )}
 
-      {/* Wallet Header + Import & Add */}
-      <div className="space-y-2.5 px-0.5">
+      {/* Minimalist Wallet Header */}
+      <div className="flex items-center justify-between gap-2 px-0.5">
         <div className="min-w-0">
           <h2 className="text-[16px] font-semibold tracking-[-0.01em]">Apple Wallet</h2>
           <p className="text-[12px] truncate" style={{ color: 'var(--text-secondary)' }}>
-            Toca una tarjeta para ver su radar y detalle
+            {cards.length === 0
+              ? 'Agrega tus tarjetas de crédito'
+              : 'Toca una tarjeta para ver cortes e historial'}
           </p>
         </div>
-        <div className="grid grid-cols-2 gap-2">
-          <button type="button" onClick={onOpenImport} className="btn-secondary text-[13px]">
-            <FileSpreadsheet size={15} style={{ color: 'var(--accent)' }} />
-            Importar hoja
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenImport}
+            aria-label="Importar tarjetas desde hoja o CSV"
+            className="h-9 w-9 rounded-full inline-flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              color: 'var(--text-secondary)',
+              border: '1px solid var(--border-hairline)',
+            }}
+          >
+            <FileSpreadsheet size={16} />
           </button>
-          <button type="button" onClick={openNewCard} className="btn-primary text-[13px]">
-            <Plus size={16} strokeWidth={2.5} />
-            Agregar tarjeta
+          <button
+            type="button"
+            onClick={openNewCard}
+            className="h-9 px-3.5 rounded-full inline-flex items-center gap-1 text-[13px] font-semibold transition-transform active:scale-95 cursor-pointer"
+            style={{
+              backgroundColor: 'var(--btn-primary-bg)',
+              color: 'var(--btn-primary-fg)',
+            }}
+          >
+            <Plus size={15} strokeWidth={2.5} />
+            Agregar
           </button>
         </div>
       </div>
 
-      {/* Apple Pay Wallet Stacked Cards + Expanded Detail */}
-      {radar.length === 0 ? (
+      {/* Wallet Deck + Selected Card Banking Detail */}
+      {banking.length === 0 ? (
         <div className="surface-card rounded-[24px] p-8 text-center">
           <CardIcon size={32} className="mx-auto mb-2.5" style={{ color: 'var(--text-tertiary)' }} />
           <p className="text-[15px] font-semibold">Tu Wallet está vacía</p>
           <p className="text-[13px] mt-1" style={{ color: 'var(--text-secondary)' }}>
-            Agrega tus tarjetas bancarias para ver tu radar de corte, pago, MSI y suscripciones.
+            Agrega tus tarjetas para calcular fechas de corte, estados de cuenta y deuda real.
           </p>
           <button type="button" onClick={openNewCard} className="btn-primary mt-4 w-full">
             <Plus size={16} strokeWidth={2.5} />
@@ -189,11 +288,11 @@ export function CardsView({
           </button>
         </div>
       ) : (
-        <div className="space-y-3.5">
+        <div className="space-y-4">
           {/* Interactive Stacked Wallet Deck */}
           <div className="relative" role="tablist" aria-label="Tarjetas en Wallet">
-            {radar.map((item, idx) => {
-              const isSelected = selectedMetrics?.card.id === item.card.id;
+            {banking.map((item, idx) => {
+              const isSelected = selectedBanking?.card.id === item.card.id;
               return (
                 <div
                   key={item.card.id}
@@ -225,395 +324,543 @@ export function CardsView({
             })}
           </div>
 
-          {/* Expanded Detail Panel for Active Wallet Card */}
-          {selectedMetrics && (
-            <article className="surface-card rounded-[24px] p-4 space-y-4 tab-enter">
-              {/* Card Title + Clear Icon+Label Action Grid */}
-              <div className="space-y-2.5">
-                <div className="min-w-0">
-                  <h3 className="text-[16px] font-bold truncate">{selectedMetrics.card.name}</h3>
-                  <p className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                    {selectedMetrics.card.bank}
-                    {selectedMetrics.card.nickname ? ` · ${selectedMetrics.card.nickname}` : ''}
-                  </p>
-                </div>
+          {/* Selected Card Real Banking Panel */}
+          {selectedBanking && (() => {
+            const { card, lastClosedCycle, openCycle } = selectedBanking;
+            const lastBadge = getLastClosedStatusBadge(lastClosedCycle);
+            const dueCountdown =
+              lastClosedCycle.status !== 'pending'
+                ? null
+                : lastClosedCycle.daysUntilDue < 0
+                  ? `Venció hace ${Math.abs(lastClosedCycle.daysUntilDue)} días`
+                  : lastClosedCycle.daysUntilDue === 0
+                    ? 'Vence hoy'
+                    : lastClosedCycle.daysUntilDue === 1
+                      ? 'Vence mañana'
+                      : `En ${lastClosedCycle.daysUntilDue} días`;
 
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onExportCard(selectedMetrics.card)}
-                    className="btn-secondary text-[12.5px] px-2.5"
-                  >
-                    <CalendarPlus size={15} style={{ color: 'var(--accent)' }} />
-                    Exportar calendario
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onUpdateCard({
-                        ...selectedMetrics.card,
-                        hideLast4: !selectedMetrics.card.hideLast4,
-                      })
-                    }
-                    className="btn-secondary text-[12.5px] px-2.5"
-                  >
-                    {selectedMetrics.card.hideLast4 ? <Eye size={15} /> : <EyeOff size={15} />}
-                    {selectedMetrics.card.hideLast4 ? 'Mostrar dígitos' : 'Ocultar dígitos'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openEditCard(selectedMetrics.card)}
-                    className="btn-secondary text-[12.5px] px-2.5"
-                  >
-                    <Pencil size={14} style={{ color: 'var(--accent)' }} />
-                    Editar tarjeta
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeletingCard(selectedMetrics.card)}
-                    className="btn-destructive text-[12.5px] px-2.5"
-                  >
-                    <Trash2 size={14} />
-                    Eliminar
-                  </button>
-                </div>
-              </div>
+            const displayClosedAmount =
+              lastClosedCycle.status === 'pending'
+                ? lastClosedCycle.remainingToPay
+                : lastClosedCycle.cycleAmount;
 
-              {/* Cutoff & Due Countdown Pills */}
-              <div className="grid grid-cols-2 gap-2.5">
-                <div
-                  className="rounded-[14px] px-3 py-2.5"
-                  style={{
-                    backgroundColor: 'var(--bg-card-subtle)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  <span
-                    className="text-[10.5px] font-semibold uppercase tracking-[0.04em] block"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    Próximo corte (día {selectedMetrics.card.cutoffDay})
-                  </span>
-                  <span className="text-[14px] font-bold tabular-nums mt-0.5 block">
-                    {selectedMetrics.daysUntilCutoff === 0
-                      ? 'Corta hoy'
-                      : selectedMetrics.daysUntilCutoff === 1
-                        ? 'En 1 día'
-                        : `En ${selectedMetrics.daysUntilCutoff} días`}
-                  </span>
-                </div>
-                <div
-                  className="rounded-[14px] px-3 py-2.5"
-                  style={{
-                    backgroundColor: 'var(--bg-card-subtle)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  <span
-                    className="text-[10.5px] font-semibold uppercase tracking-[0.04em] block"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    Límite pago (día {selectedMetrics.card.paymentDueDay})
-                  </span>
-                  <span className="text-[14px] font-bold tabular-nums mt-0.5 block">
-                    {selectedMetrics.daysUntilPayment === 0
-                      ? 'Vence hoy'
-                      : selectedMetrics.daysUntilPayment === 1
-                        ? 'Vence mañana'
-                        : `En ${selectedMetrics.daysUntilPayment} días`}
-                  </span>
-                </div>
-              </div>
+            const utilColor =
+              selectedBanking.utilizationPercent >= 80
+                ? 'var(--danger)'
+                : selectedBanking.utilizationPercent >= 50
+                  ? 'var(--warning)'
+                  : 'var(--accent)';
 
-              {/* Credit Line Utilization Bar */}
-              <div className="space-y-2.5">
-                <div className="flex items-baseline justify-between gap-2">
-                  <div>
-                    <span
-                      className="text-[11px] font-medium"
-                      style={{ color: 'var(--text-secondary)' }}
+            return (
+              <>
+                <article className="surface-card rounded-[24px] p-4.5 space-y-4 tab-enter">
+                  {/* Card Header with Single Clean ••• Action Sheet Trigger */}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h3 className="text-[17px] font-bold tracking-[-0.015em] truncate">
+                        {card.name}
+                      </h3>
+                      <p className="text-[12px] mt-0.5 truncate" style={{ color: 'var(--text-secondary)' }}>
+                        {card.bank} · Corte día {card.cutoffDay} · Pago día {card.paymentDueDay}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCardMenuOpen(true)}
+                      aria-label={`Opciones de ${card.name}`}
+                      className="h-9 w-9 rounded-full inline-flex items-center justify-center shrink-0 transition-transform active:scale-90 cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--bg-grouped)',
+                        color: 'var(--text-primary)',
+                      }}
                     >
-                      Uso de línea de crédito
-                    </span>
-                    <p className="text-[17px] font-bold tracking-[-0.02em]">
-                      <Money amount={selectedMetrics.totalUsedCredit} privacyMode={privacyMode} />{' '}
-                      <span
-                        className="text-[12px] font-normal"
-                        style={{ color: 'var(--text-secondary)' }}
-                      >
-                        de <Money amount={selectedMetrics.card.limit} privacyMode={privacyMode} />
-                      </span>
-                    </p>
+                      <MoreHorizontal size={18} strokeWidth={2.1} />
+                    </button>
                   </div>
-                  <span
-                    className="text-[12px] font-bold tabular-nums px-2 py-0.5 rounded-full"
-                    style={{
-                      backgroundColor:
-                        selectedMetrics.utilizationPercent >= 80
-                          ? 'var(--danger-soft)'
-                          : selectedMetrics.utilizationPercent >= 50
-                            ? 'var(--warning-soft)'
-                            : 'var(--accent-soft)',
-                      color:
-                        selectedMetrics.utilizationPercent >= 80
-                          ? 'var(--danger)'
-                          : selectedMetrics.utilizationPercent >= 50
-                            ? 'var(--warning)'
-                            : 'var(--accent)',
-                    }}
-                  >
-                    {Math.round(selectedMetrics.utilizationPercent)}%
-                  </span>
-                </div>
 
-                <div
-                  className="h-2.5 w-full rounded-full overflow-hidden"
-                  style={{ backgroundColor: 'var(--bg-grouped)' }}
-                  role="progressbar"
-                  aria-valuenow={Math.round(selectedMetrics.utilizationPercent)}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-label={`Uso de crédito de ${selectedMetrics.card.name}`}
-                >
+                  {/* METRIC 1: Pago para no generar intereses (Último corte cerrado) */}
                   <div
-                    className="h-full rounded-full transition-all duration-500"
+                    className="rounded-[18px] p-4 space-y-3"
                     style={{
-                      width: `${Math.min(100, selectedMetrics.utilizationPercent)}%`,
-                      backgroundColor:
-                        selectedMetrics.utilizationPercent >= 80
-                          ? 'var(--danger)'
-                          : selectedMetrics.utilizationPercent >= 50
-                            ? 'var(--warning)'
-                            : 'var(--accent)',
+                      backgroundColor: 'var(--bg-card-subtle)',
+                      border: '1px solid var(--border-hairline)',
                     }}
-                  />
-                </div>
-
-                <div
-                  className="grid grid-cols-4 gap-1.5 pt-2 text-[10.5px]"
-                  style={{ borderTop: '1px solid var(--border-hairline)' }}
-                >
-                  <div>
-                    <span style={{ color: 'var(--text-tertiary)' }} className="block">
-                      Mes
-                    </span>
-                    <Money
-                      amount={selectedMetrics.currentCycleSpend}
-                      privacyMode={privacyMode}
-                      className="font-semibold text-[11.5px] mt-0.5"
-                    />
-                  </div>
-                  <div>
-                    <span style={{ color: 'var(--text-tertiary)' }} className="block">
-                      MSI
-                    </span>
-                    <Money
-                      amount={selectedMetrics.remainingMsiBalance}
-                      privacyMode={privacyMode}
-                      className="font-semibold text-[11.5px] mt-0.5"
-                    />
-                  </div>
-                  <div>
-                    <span style={{ color: 'var(--text-tertiary)' }} className="block">
-                      Fijos
-                    </span>
-                    <Money
-                      amount={selectedMetrics.monthlySubscriptionsDue}
-                      privacyMode={privacyMode}
-                      className="font-semibold text-[11.5px] mt-0.5"
-                    />
-                  </div>
-                  <div className="text-right">
-                    <span style={{ color: 'var(--text-tertiary)' }} className="block">
-                      Disponible
-                    </span>
-                    <Money
-                      amount={selectedMetrics.availableCredit}
-                      privacyMode={privacyMode}
-                      className="font-semibold text-[11.5px] mt-0.5 text-[var(--positive)]"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Recent Movements on Selected Card */}
-              {selectedCardRecentTx.length > 0 && (
-                <div
-                  className="pt-3 space-y-1.5"
-                  style={{ borderTop: '1px solid var(--border-hairline)' }}
-                >
-                  <span
-                    className="text-[11px] font-semibold uppercase tracking-[0.04em] block"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    Movimientos recientes en esta tarjeta
-                  </span>
-                  <ul className="hairline-list">
-                    {selectedCardRecentTx.map((tx) => (
-                      <li key={tx.id}>
-                        <button
-                          type="button"
-                          onClick={() => onEditTransaction(tx)}
-                          className="w-full flex items-center gap-2.5 py-2 text-left active:opacity-75 cursor-pointer"
-                        >
-                          <CategoryIcon
-                            category={tx.category}
-                            size="sm"
-                            customCategories={customCategories}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <p className="text-[12.5px] font-semibold truncate">{tx.description}</p>
-                            <p className="text-[11px]" style={{ color: 'var(--text-tertiary)' }}>
-                              {formatShortDate(tx.date)}
-                              {tx.isMsi && tx.msiMonths ? ` · ${tx.msiMonths} MSI` : ''}
-                            </p>
-                          </div>
-                          <Money
-                            amount={-tx.amount}
-                            privacyMode={privacyMode}
-                            showSign
-                            className="text-[12.5px] font-semibold tabular-nums shrink-0"
-                          />
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </article>
-          )}
-        </div>
-      )}
-
-      {/* Active MSI Purchases Section */}
-      <section className="surface-card rounded-[24px] p-5 space-y-4">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-1.5">
-              <Layers size={16} style={{ color: 'var(--accent)' }} />
-              <h2 className="text-[16px] font-semibold tracking-[-0.01em]">
-                Compras a MSI activas
-              </h2>
-            </div>
-            <p className="text-[12px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-              {activeMsi.length} {activeMsi.length === 1 ? 'plan activo' : 'planes activos'} este mes
-            </p>
-          </div>
-          <div className="text-right shrink-0">
-            <span className="text-[11px] block" style={{ color: 'var(--text-secondary)' }}>
-              Compromiso mensual
-            </span>
-            <p
-              className="text-[17px] font-bold tracking-[-0.02em] tabular-nums"
-              style={{ color: 'var(--accent)' }}
-            >
-              <Money amount={totalMonthlyMsi} privacyMode={privacyMode} />
-              <span className="text-[11px] font-medium">/mes</span>
-            </p>
-          </div>
-        </div>
-
-        {activeMsi.length === 0 ? (
-          <div className="py-4 text-center">
-            <CalendarClock
-              size={22}
-              className="mx-auto mb-1.5"
-              style={{ color: 'var(--text-tertiary)' }}
-            />
-            <p className="text-[13px]" style={{ color: 'var(--text-secondary)' }}>
-              No tienes compras activas a Meses Sin Intereses.
-            </p>
-          </div>
-        ) : (
-          <>
-            <div
-              className="hairline-list"
-              style={{ borderTop: '1px solid var(--border-hairline)' }}
-            >
-              {activeMsi.map((msi) => {
-                const progressPct = Math.min(
-                  100,
-                  Math.round((msi.currentInstallment / msi.totalInstallments) * 100)
-                );
-                const tpl = msi.card
-                  ? resolveCardTemplate(msi.card.bankTemplateId, msi.card.bank)
-                  : null;
-
-                return (
-                  <button
-                    key={msi.transaction.id}
-                    type="button"
-                    onClick={() => onEditTransaction(msi.transaction)}
-                    className="w-full text-left py-3.5 transition-opacity active:opacity-75 cursor-pointer"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <p className="text-[14px] font-semibold truncate">
-                          {msi.transaction.description}
-                        </p>
-                        <div
-                          className="flex items-center gap-1.5 text-[12px] mt-0.5"
+                        <span
+                          className="text-[11px] font-semibold uppercase tracking-[0.04em] block"
                           style={{ color: 'var(--text-secondary)' }}
                         >
-                          <span
-                            className="h-2 w-2 rounded-full shrink-0"
-                            style={{ backgroundColor: tpl?.swatch ?? '#0A84FF' }}
+                          Pago para no generar intereses
+                        </span>
+                        <span
+                          className="text-[11.5px] mt-0.5 block truncate"
+                          style={{ color: 'var(--text-tertiary)' }}
+                        >
+                          Corte {formatCycleDateShort(lastClosedCycle.dates.cutoffDate)} (
+                          {formatCycleDateShort(lastClosedCycle.dates.startDate)} –{' '}
+                          {formatCycleDateShort(lastClosedCycle.dates.cutoffDate)})
+                        </span>
+                      </div>
+                      <span
+                        className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full whitespace-nowrap shrink-0"
+                        style={{ backgroundColor: lastBadge.bg, color: lastBadge.color }}
+                      >
+                        {lastBadge.label}
+                      </span>
+                    </div>
+
+                    <div className="flex items-end justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-[28px] font-bold tracking-[-0.03em] leading-none tabular-nums">
+                          <Money amount={displayClosedAmount} privacyMode={privacyMode} />
+                        </p>
+                        <p
+                          className="text-[12px] mt-1.5 truncate"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          Límite:{' '}
+                          <strong style={{ color: 'var(--text-primary)' }}>
+                            {formatCycleDateShort(lastClosedCycle.dates.dueDate)}
+                          </strong>
+                          {dueCountdown ? ` · ${dueCountdown}` : ''}
+                        </p>
+                        {lastClosedCycle.status === 'pending' && lastClosedCycle.paidAmount > 0 && (
+                          <p className="text-[11.5px] mt-0.5" style={{ color: 'var(--positive)' }}>
+                            Abonado{' '}
+                            <Money amount={lastClosedCycle.paidAmount} privacyMode={privacyMode} />{' '}
+                            de{' '}
+                            <Money amount={lastClosedCycle.cycleAmount} privacyMode={privacyMode} />
+                          </p>
+                        )}
+                      </div>
+
+                      {lastClosedCycle.status === 'pending' &&
+                        lastClosedCycle.remainingToPay > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => openPaymentForCycle(lastClosedCycle)}
+                            className="h-9 px-3.5 rounded-full text-[12.5px] font-semibold shrink-0 transition-transform active:scale-95 cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--accent)',
+                              color: '#FFFFFF',
+                            }}
+                          >
+                            Registrar pago
+                          </button>
+                        )}
+                    </div>
+
+                    {/* Clean Direct Action: + Estado de cuenta */}
+                    <div
+                      className="pt-2.5 flex items-center justify-between gap-2"
+                      style={{ borderTop: '1px solid var(--border-hairline)' }}
+                    >
+                      <span
+                        className="text-[11.5px] truncate"
+                        style={{ color: 'var(--text-tertiary)' }}
+                      >
+                        {lastClosedCycle.statement
+                          ? lastClosedCycle.statement.mode === 'override'
+                            ? 'Saldo exacto del banco cargado'
+                            : 'Estado manual sumado a gastos'
+                          : 'Calculado por tus movimientos'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openStatementForCycle(lastClosedCycle.cycleKey)}
+                        className="inline-flex items-center gap-1 text-[12.5px] font-semibold shrink-0 cursor-pointer active:opacity-70"
+                        style={{ color: 'var(--accent)' }}
+                      >
+                        <Plus size={14} strokeWidth={2.5} />
+                        Estado de cuenta
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* METRIC 2: Saldo acumulado total (Deuda actual) + Credit Line Bar */}
+                  <div className="space-y-3 pt-0.5">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <div className="min-w-0">
+                        <span
+                          className="text-[11px] font-semibold uppercase tracking-[0.04em] block"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          Saldo acumulado total
+                        </span>
+                        <p className="text-[22px] font-bold tracking-[-0.025em] mt-0.5 tabular-nums">
+                          <Money
+                            amount={selectedBanking.totalAccumulatedDebt}
+                            privacyMode={privacyMode}
                           />
-                          <span className="truncate">{msi.card?.name ?? 'Tarjeta'}</span>
-                          <span>·</span>
-                          <span className="font-semibold" style={{ color: 'var(--accent)' }}>
-                            Mes {msi.currentInstallment} de {msi.totalInstallments}
-                          </span>
-                        </div>
+                        </p>
                       </div>
                       <div className="text-right shrink-0">
-                        <p className="text-[14px] font-bold tabular-nums">
-                          <Money amount={msi.monthlyAmount} privacyMode={privacyMode} />
-                          <span
-                            className="text-[11px] font-normal"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            /mes
-                          </span>
-                        </p>
-                        <p className="text-[11px] tabular-nums" style={{ color: 'var(--text-tertiary)' }}>
-                          Restan <Money amount={msi.remainingBalance} privacyMode={privacyMode} />
-                        </p>
+                        <span
+                          className="text-[11px] block"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          Disponible real
+                        </span>
+                        <Money
+                          amount={selectedBanking.availableCredit}
+                          privacyMode={privacyMode}
+                          className="text-[14.5px] font-bold tabular-nums text-[var(--positive)]"
+                        />
                       </div>
+                    </div>
+
+                    {/* Credit Line Utilization Bar */}
+                    <div>
+                      <div
+                        className="h-2 w-full rounded-full overflow-hidden"
+                        style={{ backgroundColor: 'var(--bg-grouped)' }}
+                        role="progressbar"
+                        aria-valuenow={Math.round(selectedBanking.utilizationPercent)}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-label={`Uso de línea de crédito de ${card.name}`}
+                      >
+                        <div
+                          className="h-full rounded-full transition-all duration-500"
+                          style={{
+                            width: `${Math.min(100, selectedBanking.utilizationPercent)}%`,
+                            backgroundColor: utilColor,
+                          }}
+                        />
+                      </div>
+                      <div
+                        className="flex items-center justify-between gap-2 mt-1.5 text-[11px] tabular-nums"
+                        style={{ color: 'var(--text-tertiary)' }}
+                      >
+                        <span>
+                          {Math.round(selectedBanking.utilizationPercent)}% utilizado
+                        </span>
+                        <span>
+                          Límite <Money amount={card.limit} privacyMode={privacyMode} />
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Clean 3-column Real Debt Composition */}
+                    <div
+                      className="grid grid-cols-3 gap-2 pt-3 text-[11px]"
+                      style={{ borderTop: '1px solid var(--border-hairline)' }}
+                    >
+                      <div className="min-w-0">
+                        <span style={{ color: 'var(--text-tertiary)' }} className="block truncate">
+                          Cortes pend.
+                        </span>
+                        <Money
+                          amount={selectedBanking.unpaidClosedBalance}
+                          privacyMode={privacyMode}
+                          className="font-semibold text-[12.5px] mt-0.5 block truncate"
+                        />
+                      </div>
+                      <div className="min-w-0">
+                        <span style={{ color: 'var(--text-tertiary)' }} className="block truncate">
+                          En curso ({formatCycleDateShort(openCycle.dates.cutoffDate)})
+                        </span>
+                        <Money
+                          amount={selectedBanking.openCycleAccumulated}
+                          privacyMode={privacyMode}
+                          className="font-semibold text-[12.5px] mt-0.5 block truncate"
+                        />
+                      </div>
+                      <div className="min-w-0 text-right">
+                        <span style={{ color: 'var(--text-tertiary)' }} className="block truncate">
+                          MSI vigentes
+                        </span>
+                        <Money
+                          amount={selectedBanking.remainingMsiBalance}
+                          privacyMode={privacyMode}
+                          className="font-semibold text-[12.5px] mt-0.5 block truncate"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </article>
+
+                {/* Active MSI Section (collapses to 1 subtle line when 0 active plans) */}
+                {selectedCardMsi.length === 0 ? (
+                  <div className="surface-card rounded-[16px] px-4 py-3 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Layers size={15} style={{ color: 'var(--text-tertiary)' }} />
+                      <span className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                        Meses sin intereses
+                      </span>
+                    </div>
+                    <span className="text-[12px]" style={{ color: 'var(--text-tertiary)' }}>
+                      0 planes activos
+                    </span>
+                  </div>
+                ) : (
+                  <section className="surface-card rounded-[22px] p-4.5 space-y-3">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Layers size={15} style={{ color: 'var(--accent)' }} />
+                        <h3 className="text-[15px] font-semibold tracking-[-0.01em] truncate">
+                          Meses sin intereses ({selectedCardMsi.length})
+                        </h3>
+                      </div>
+                      <span
+                        className="text-[13px] font-bold tabular-nums shrink-0"
+                        style={{ color: 'var(--accent)' }}
+                      >
+                        <Money amount={selectedCardMonthlyMsi} privacyMode={privacyMode} />
+                        <span className="text-[11px] font-normal">/mes</span>
+                      </span>
                     </div>
 
                     <div
-                      className="mt-2.5 h-1.5 w-full rounded-full overflow-hidden"
-                      style={{ backgroundColor: 'var(--bg-grouped)' }}
+                      className="hairline-list"
+                      style={{ borderTop: '1px solid var(--border-hairline)' }}
                     >
-                      <div
-                        className="h-full rounded-full transition-all duration-500"
-                        style={{
-                          width: `${progressPct}%`,
-                          backgroundColor: 'var(--accent)',
-                        }}
-                      />
+                      {selectedCardMsi.map((msi) => {
+                        const progressPct = Math.min(
+                          100,
+                          Math.round((msi.installmentNumber / msi.totalInstallments) * 100)
+                        );
+                        const remainingAmount =
+                          msi.monthlyAmount * msi.remainingInstallmentsFromHere;
+                        return (
+                          <button
+                            key={msi.transaction.id}
+                            type="button"
+                            onClick={() => onEditTransaction(msi.transaction)}
+                            className="w-full text-left py-3 transition-opacity active:opacity-75 cursor-pointer"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="text-[13.5px] font-semibold truncate">
+                                  {msi.transaction.description}
+                                </p>
+                                <p
+                                  className="text-[11.5px] mt-0.5"
+                                  style={{ color: 'var(--text-secondary)' }}
+                                >
+                                  Mes {msi.installmentNumber} de {msi.totalInstallments} · Restan{' '}
+                                  <Money amount={remainingAmount} privacyMode={privacyMode} />
+                                </p>
+                              </div>
+                              <Money
+                                amount={msi.monthlyAmount}
+                                privacyMode={privacyMode}
+                                className="text-[13.5px] font-bold tabular-nums shrink-0"
+                              />
+                            </div>
+                            <div
+                              className="mt-2 h-1 w-full rounded-full overflow-hidden"
+                              style={{ backgroundColor: 'var(--bg-grouped)' }}
+                            >
+                              <div
+                                className="h-full rounded-full"
+                                style={{
+                                  width: `${progressPct}%`,
+                                  backgroundColor: 'var(--accent)',
+                                }}
+                              />
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
-                  </button>
-                );
-              })}
-            </div>
+                  </section>
+                )}
 
-            <div
-              className="flex items-center justify-between pt-3 text-[12.5px]"
-              style={{ borderTop: '1px solid var(--border-hairline)' }}
-            >
-              <span style={{ color: 'var(--text-secondary)' }}>Saldo total pendiente en MSI</span>
-              <Money
-                amount={totalRemainingMsi}
-                privacyMode={privacyMode}
-                className="font-bold tabular-nums text-[var(--text-primary)]"
-              />
-            </div>
-          </>
-        )}
-      </section>
+                {/* Historial de cortes (Specific to Selected Card) */}
+                <section className="surface-card rounded-[22px] overflow-hidden">
+                  <div className="px-4.5 pt-4 pb-3 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <h3 className="text-[15.5px] font-semibold tracking-[-0.01em] truncate">
+                        Historial de cortes
+                      </h3>
+                      <p className="text-[11.5px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                        {card.name} · Toca un periodo para ver el detalle
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openStatementForCycle(lastClosedCycle.cycleKey)}
+                      className="text-[12.5px] font-semibold inline-flex items-center gap-0.5 shrink-0 cursor-pointer active:opacity-70"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      <Plus size={14} strokeWidth={2.4} />
+                      Cargar
+                    </button>
+                  </div>
 
+                  <ul
+                    className="hairline-list"
+                    style={{ borderTop: '1px solid var(--border-hairline)' }}
+                  >
+                    {selectedBanking.history.map((cycle) => {
+                      const badge = getHistoryStatusBadge(cycle);
+                      const subtitleLabel = cycle.isOpen
+                        ? `Periodo en curso · Límite ${formatCycleDateShort(cycle.dates.dueDate)}`
+                        : cycle.isLastClosed
+                          ? `Último corte · Límite ${formatCycleDateShort(cycle.dates.dueDate)}`
+                          : `Límite ${formatCycleDateShort(cycle.dates.dueDate)}`;
+
+                      return (
+                        <li key={cycle.cycleKey}>
+                          <button
+                            type="button"
+                            onClick={() => setDetailCycleKey(cycle.cycleKey)}
+                            className="w-full px-4.5 py-3.5 flex items-center justify-between gap-3 text-left transition-colors active:opacity-70 cursor-pointer"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="text-[14px] font-semibold truncate">
+                                  Corte {formatCycleDateWithYear(cycle.dates.cutoffDate)}
+                                </span>
+                                {cycle.statement && (
+                                  <FileText
+                                    size={12}
+                                    style={{ color: 'var(--accent)' }}
+                                    className="shrink-0"
+                                    aria-label="Estado de cuenta capturado"
+                                  />
+                                )}
+                              </div>
+                              <p
+                                className="text-[11.5px] mt-0.5 truncate"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                {subtitleLabel}
+                              </p>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <div className="text-right">
+                                <Money
+                                  amount={cycle.cycleAmount}
+                                  privacyMode={privacyMode}
+                                  className="text-[14px] font-bold tabular-nums block"
+                                />
+                                <span
+                                  className="inline-block mt-0.5 text-[10.5px] font-semibold px-2 py-0.5 rounded-full"
+                                  style={{ backgroundColor: badge.bg, color: badge.color }}
+                                >
+                                  {badge.label}
+                                </span>
+                              </div>
+                              <ChevronRight
+                                size={16}
+                                style={{ color: 'var(--text-tertiary)' }}
+                                className="shrink-0"
+                              />
+                            </div>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              </>
+            );
+          })()}
+        </div>
+      )}
+
+      {/* iOS Action Sheet for Selected Card (•••) */}
+      {selectedBanking && (
+        <ActionSheetDialog
+          open={cardMenuOpen}
+          onClose={() => setCardMenuOpen(false)}
+          title={selectedBanking.card.name}
+          subtitle={`${selectedBanking.card.bank} · Corte día ${selectedBanking.card.cutoffDay}`}
+          items={[
+            {
+              id: 'load-statement',
+              label: 'Cargar estado de cuenta (monto total)',
+              icon: <FileText size={18} />,
+              onSelect: () => openStatementForCycle(selectedBanking.lastClosedCycle.cycleKey),
+            },
+            {
+              id: 'register-payment',
+              label: 'Registrar pago de tarjeta',
+              icon: <CheckCircle2 size={18} />,
+              onSelect: () => openPaymentForCycle(selectedBanking.lastClosedCycle),
+            },
+            {
+              id: 'toggle-digits',
+              label: selectedBanking.card.hideLast4 ? 'Mostrar dígitos' : 'Ocultar dígitos',
+              icon: selectedBanking.card.hideLast4 ? <Eye size={18} /> : <EyeOff size={18} />,
+              onSelect: () =>
+                onUpdateCard({
+                  ...selectedBanking.card,
+                  hideLast4: !selectedBanking.card.hideLast4,
+                }),
+            },
+            {
+              id: 'export-ics',
+              label: 'Exportar recordatorios (.ics)',
+              icon: <CalendarPlus size={18} />,
+              onSelect: () => onExportCard(selectedBanking.card),
+            },
+            {
+              id: 'edit-card',
+              label: 'Editar tarjeta',
+              icon: <Pencil size={18} />,
+              onSelect: () => openEditCard(selectedBanking.card),
+            },
+            {
+              id: 'delete-card',
+              label: 'Eliminar tarjeta',
+              icon: <Trash2 size={18} />,
+              destructive: true,
+              onSelect: () => setDeletingCard(selectedBanking.card),
+            },
+          ]}
+        />
+      )}
+
+      {/* Load / Edit Bank Statement Modal */}
+      <CardStatementModal
+        open={statementModalOpen}
+        onClose={() => setStatementModalOpen(false)}
+        card={selectedBanking?.card ?? null}
+        cycles={selectedBanking?.history ?? []}
+        initialCycleKey={statementInitialCycleKey}
+        privacyMode={privacyMode}
+        onSave={onSaveCardStatement}
+        onDeleteStatement={onDeleteCardStatement}
+      />
+
+      {/* Register Card Payment Modal */}
+      <CardPaymentModal
+        open={Boolean(activePaymentCycle)}
+        onClose={() => setPaymentCycleKey(null)}
+        cycle={activePaymentCycle}
+        privacyMode={privacyMode}
+        onConfirmPayment={onRecordCardPayment}
+      />
+
+      {/* Cycle History Detail Bottom Sheet */}
+      <CardCycleDetailModal
+        open={Boolean(activeDetailCycle)}
+        onClose={() => setDetailCycleKey(null)}
+        cycle={activeDetailCycle}
+        customCategories={customCategories}
+        privacyMode={privacyMode}
+        onEditStatement={(cycle) => openStatementForCycle(cycle.cycleKey)}
+        onRegisterPayment={(cycle) => openPaymentForCycle(cycle)}
+        onTogglePaidStatus={(cycle, nextStatus) =>
+          onMarkCycleStatus({
+            cardId: cycle.card.id,
+            cycleKey: cycle.cycleKey,
+            cutoffDate: cycle.dates.cutoffISO,
+            dueDate: cycle.dates.dueISO,
+            effectiveCycleAmount: cycle.cycleAmount,
+            status: nextStatus,
+          })
+        }
+        onEditTransaction={onEditTransaction}
+      />
+
+      {/* Create / Edit Card Modal */}
       <CardFormModal
         open={formOpen}
         onClose={() => setFormOpen(false)}
@@ -624,6 +871,7 @@ export function CardsView({
         }}
       />
 
+      {/* Delete Card Confirm Dialog */}
       <ConfirmDialog
         open={Boolean(deletingCard)}
         title="Eliminar tarjeta"

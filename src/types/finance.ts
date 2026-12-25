@@ -170,6 +170,24 @@ export interface StreamingCatalog {
   platforms: CatalogPlatform[];
 }
 
+export type CardStatementMode = 'override' | 'add';
+
+export type CardStatementStatus = 'pending' | 'paid';
+
+export interface CardStatement {
+  id: string;
+  cardId: string;
+  cycleKey: string; // e.g. "2026-12" (YYYY-MM of the cutoff date)
+  cutoffDate: string; // YYYY-MM-DD
+  dueDate: string; // YYYY-MM-DD
+  statementAmount: number;
+  mode: CardStatementMode;
+  paidAmount: number;
+  status: CardStatementStatus;
+  paidAt?: string; // YYYY-MM-DD
+  note?: string;
+}
+
 /** Legacy category-to-limit map retained for backwards-compatible JSON imports and migration. */
 export type BudgetsMap = Partial<Record<DefaultExpenseCategory, number>> & Record<string, number | undefined>;
 
@@ -181,6 +199,7 @@ export interface FinanceState {
   budgetItems: BudgetItem[];
   customCategories: CustomCategoryItem[];
   subscriptions: Subscription[];
+  cardStatements: CardStatement[];
 }
 
 export const EXPENSE_CATEGORIES: DefaultExpenseCategory[] = [

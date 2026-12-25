@@ -33,6 +33,9 @@ import type {
   BudgetType,
   CardFinish,
   CardNetwork,
+  CardStatement,
+  CardStatementMode,
+  CardStatementStatus,
   ColorSchemePreference,
   CreditCard,
   CurrencyCode,
@@ -60,6 +63,7 @@ const ICON_STORAGE_KEY = 'money_app_icon';
 const BUDGET_ITEMS_STORAGE_KEY = 'money_budget_items_v1';
 const CUSTOM_CATEGORIES_STORAGE_KEY = 'money_custom_categories_v1';
 const SUBSCRIPTIONS_STORAGE_KEY = 'money_subscriptions_v1';
+const CARD_STATEMENTS_STORAGE_KEY = 'cardStatements';
 
 const VALID_COLORS = Object.keys(CARD_THEMES);
 const VALID_NETWORKS: CardNetwork[] = ['visa', 'mastercard', 'amex'];
@@ -520,6 +524,7 @@ export function validateImportedData(raw: unknown): FinanceState | null {
     ? sanitizeBudgetItems(obj.budgetItems)
     : migrateLegacyBudgetsMapToItems(obj.budgets);
   const customCategories = sanitizeCustomCategories(obj.customCategories);
+  const cardStatements = sanitizeCardStatements(obj.cardStatements);
 
   return {
     version: 4,
@@ -529,7 +534,71 @@ export function validateImportedData(raw: unknown): FinanceState | null {
     budgetItems,
     customCategories,
     subscriptions,
+    cardStatements,
   };
+}
+
+const CYCLE_KEY_REGEX = /^[0-9]{4}-(0[1-9]|1[0-2])$/;
+
+function sanitizeCardStatements(raw: unknown): CardStatement[] {
+  if (!Array.isArray(raw)) return [];
+  const items: CardStatement[] = [];
+  const seenKeys = new Set<string>();
+  for (const entry of raw.slice(0, 500)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const cardId = cleanSingleLine(obj.cardId, 64);
+    const cycleKey =
+      typeof obj.cycleKey === 'string' && CYCLE_KEY_REGEX.test(obj.cycleKey.trim())
+        ? obj.cycleKey.trim()
+        : '';
+    const cutoffDate =
+      typeof obj.cutoffDate === 'string' && CALENDAR_DATE_REGEX.test(obj.cutoffDate.trim())
+        ? obj.cutoffDate.trim()
+        : '';
+    const dueDate =
+      typeof obj.dueDate === 'string' && CALENDAR_DATE_REGEX.test(obj.dueDate.trim())
+        ? obj.dueDate.trim()
+        : '';
+    if (!cardId || !cycleKey || !cutoffDate || !dueDate) continue;
+
+    const dedupeKey = `${cardId}::${cycleKey}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+
+    const rawId = cleanSingleLine(obj.id, 80);
+    const id = rawId || `stmt-${cardId}-${cycleKey}`;
+    const statementAmount =
+      typeof obj.statementAmount === 'number' && Number.isFinite(obj.statementAmount)
+        ? Math.min(100000000, Math.max(0, Math.round(obj.statementAmount * 100) / 100))
+        : 0;
+    const paidAmount =
+      typeof obj.paidAmount === 'number' && Number.isFinite(obj.paidAmount)
+        ? Math.min(100000000, Math.max(0, Math.round(obj.paidAmount * 100) / 100))
+        : 0;
+    const mode: CardStatementMode = obj.mode === 'add' ? 'add' : 'override';
+    const status: CardStatementStatus = obj.status === 'paid' ? 'paid' : 'pending';
+    const paidAt =
+      typeof obj.paidAt === 'string' && CALENDAR_DATE_REGEX.test(obj.paidAt.trim())
+        ? obj.paidAt.trim()
+        : undefined;
+    const note = cleanSingleLine(obj.note, 140) || undefined;
+
+    items.push({
+      id,
+      cardId,
+      cycleKey,
+      cutoffDate,
+      dueDate,
+      statementAmount,
+      mode,
+      paidAmount,
+      status,
+      ...(paidAt ? { paidAt } : {}),
+      ...(note ? { note } : {}),
+    });
+  }
+  return items;
 }
 
 function serializeTransactionForFirestore(ownerId: string, tx: Omit<Transaction, 'id'>) {
@@ -700,17 +769,37 @@ function saveLocalSubscriptions(items: Subscription[]): void {
   }
 }
 
+function loadLocalCardStatements(): CardStatement[] {
+  try {
+    const raw = localStorage.getItem(CARD_STATEMENTS_STORAGE_KEY);
+    if (!raw) return [];
+    return sanitizeCardStatements(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalCardStatements(items: CardStatement[]): void {
+  try {
+    localStorage.setItem(CARD_STATEMENTS_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // ignore
+  }
+}
+
 function createInitialLocalState(): FinanceState {
   const seed = createSeedState();
   const localBudgets = loadLocalBudgetItems();
   const localCustomCats = loadLocalCustomCategories();
   const localSubs = loadLocalSubscriptions();
+  const localStatements = loadLocalCardStatements();
   return {
     ...seed,
     subscriptions: localSubs ?? seed.subscriptions,
     budgets: budgetItemsToLegacyMap(localBudgets),
     budgetItems: localBudgets,
     customCategories: localCustomCats,
+    cardStatements: localStatements,
   };
 }
 
@@ -732,6 +821,9 @@ export function useFinanceStore() {
   const [colorScheme, setColorSchemeState] = useState<ColorSchemePreference>(loadInitialColorScheme);
   const [appIcon, setAppIconState] = useState<AppIconVariant>(loadInitialAppIcon);
 
+  const latestTransactionsRef = useRef<Transaction[]>(state.transactions);
+  latestTransactionsRef.current = state.transactions;
+
   const latestBudgetItemsRef = useRef<BudgetItem[]>(state.budgetItems);
   latestBudgetItemsRef.current = state.budgetItems;
 
@@ -740,6 +832,9 @@ export function useFinanceStore() {
 
   const latestSubscriptionsRef = useRef<Subscription[]>(state.subscriptions);
   latestSubscriptionsRef.current = state.subscriptions;
+
+  const latestCardStatementsRef = useRef<CardStatement[]>(state.cardStatements);
+  latestCardStatementsRef.current = state.cardStatements;
 
   useEffect(() => {
     let unsubTx: Unsubscribe | null = null;
@@ -989,6 +1084,11 @@ export function useFinanceStore() {
     const onStorage = (e: StorageEvent) => {
       if (e.key === SCHEME_STORAGE_KEY) setColorSchemeState(loadInitialColorScheme());
       if (e.key === ICON_STORAGE_KEY) setAppIconState(loadInitialAppIcon());
+      if (e.key === CARD_STATEMENTS_STORAGE_KEY) {
+        const next = loadLocalCardStatements();
+        latestCardStatementsRef.current = next;
+        setState((prev) => ({ ...prev, cardStatements: next }));
+      }
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -1090,8 +1190,12 @@ export function useFinanceStore() {
 
   const deleteTransaction = useCallback(
     async (id: string): Promise<boolean> => {
-      const u = await ensureAuthenticatedUser();
-      if (!u) return false;
+      const nextTransactions = latestTransactionsRef.current.filter((t) => t.id !== id);
+      latestTransactionsRef.current = nextTransactions;
+      setState((prev) => ({ ...prev, transactions: nextTransactions }));
+
+      const currentUser = auth.currentUser;
+      if (!currentUser) return true;
       try {
         await deleteDoc(doc(db, 'transactions', id));
         return true;
@@ -1099,7 +1203,31 @@ export function useFinanceStore() {
         handleFirestoreError(err, OperationType.DELETE, `transactions/${id}`);
       }
     },
-    [ensureAuthenticatedUser]
+    []
+  );
+
+  const restoreTransaction = useCallback(
+    async (tx: Transaction, index: number): Promise<boolean> => {
+      const current = latestTransactionsRef.current;
+      if (current.some((t) => t.id === tx.id)) return false;
+
+      const at = Math.max(0, Math.min(index, current.length));
+      const nextTransactions = [...current.slice(0, at), tx, ...current.slice(at)];
+      latestTransactionsRef.current = nextTransactions;
+      setState((prev) => ({ ...prev, transactions: nextTransactions }));
+
+      const currentUser = auth.currentUser;
+      if (!currentUser) return true;
+      const { id: _ignored, ...rest } = tx;
+      try {
+        await setDoc(doc(db, 'transactions', tx.id), serializeTransactionForFirestore(currentUser.uid, rest));
+        return true;
+      } catch (err) {
+        console.warn('No se pudo restaurar el movimiento en la nube', err);
+        return false;
+      }
+    },
+    []
   );
 
   const addCard = useCallback(
@@ -1167,6 +1295,12 @@ export function useFinanceStore() {
       if (!u) return false;
       try {
         removeCardImage(id);
+        const remainingStatements = latestCardStatementsRef.current.filter((s) => s.cardId !== id);
+        if (remainingStatements.length !== latestCardStatementsRef.current.length) {
+          latestCardStatementsRef.current = remainingStatements;
+          saveLocalCardStatements(remainingStatements);
+          setState((prev) => ({ ...prev, cardStatements: remainingStatements }));
+        }
         const batch = writeBatch(db);
         batch.delete(doc(db, 'cards', id));
         const [orphanedTx, orphanedSubs] = await Promise.all([
@@ -1558,9 +1692,21 @@ export function useFinanceStore() {
 
         const nextBudgetItems = sanitizeBudgetItems(next.budgetItems ?? []);
         const nextCustomCats = sanitizeCustomCategories(next.customCategories ?? []);
+        const remappedStatements = sanitizeCardStatements(
+          (next.cardStatements ?? [])
+            .map((stmt) => {
+              const mappedCardId = cardIdMap.get(stmt.cardId);
+              if (!mappedCardId) return null;
+              return { ...stmt, cardId: mappedCardId, id: `stmt-${mappedCardId}-${stmt.cycleKey}` };
+            })
+            .filter(Boolean)
+        );
         saveLocalSubscriptions(next.subscriptions ?? []);
         saveLocalBudgetItems(nextBudgetItems);
         saveLocalCustomCategories(nextCustomCats);
+        latestCardStatementsRef.current = remappedStatements;
+        saveLocalCardStatements(remappedStatements);
+        setState((prev) => ({ ...prev, cardStatements: remappedStatements }));
         for (const item of nextBudgetItems) {
           batch.set(
             doc(db, 'budgets', u.uid, 'items', item.id),
@@ -1580,6 +1726,169 @@ export function useFinanceStore() {
       }
     },
     [ensureAuthenticatedUser]
+  );
+
+  const commitLocalCardStatements = useCallback((nextStatements: CardStatement[]) => {
+    const clean = sanitizeCardStatements(nextStatements);
+    latestCardStatementsRef.current = clean;
+    saveLocalCardStatements(clean);
+    setState((prev) => ({ ...prev, cardStatements: clean }));
+    return clean;
+  }, []);
+
+  const saveCardStatement = useCallback(
+    (payload: {
+      cardId: string;
+      cycleKey: string;
+      cutoffDate: string;
+      dueDate: string;
+      statementAmount: number;
+      mode: CardStatementMode;
+      status: CardStatementStatus;
+      paidAmount?: number;
+      paidAt?: string;
+      note?: string;
+    }): CardStatement => {
+      const now = new Date();
+      const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const existing = latestCardStatementsRef.current.find(
+        (s) => s.cardId === payload.cardId && s.cycleKey === payload.cycleKey
+      );
+      const cleanAmount = Math.min(
+        100000000,
+        Math.max(0, Math.round(payload.statementAmount * 100) / 100)
+      );
+      const status: CardStatementStatus = payload.status === 'paid' ? 'paid' : 'pending';
+      const paidAmount =
+        payload.paidAmount !== undefined
+          ? Math.min(100000000, Math.max(0, Math.round(payload.paidAmount * 100) / 100))
+          : status === 'paid'
+            ? cleanAmount
+            : (existing?.paidAmount ?? 0);
+      const paidAt =
+        status === 'paid' ? (payload.paidAt ?? existing?.paidAt ?? todayISO) : undefined;
+      const cleanNote = cleanSingleLine(payload.note, 140) || undefined;
+
+      const record: CardStatement = {
+        id: existing?.id ?? `stmt-${payload.cardId}-${payload.cycleKey}`,
+        cardId: payload.cardId,
+        cycleKey: payload.cycleKey,
+        cutoffDate: payload.cutoffDate,
+        dueDate: payload.dueDate,
+        statementAmount: cleanAmount,
+        mode: payload.mode === 'add' ? 'add' : 'override',
+        paidAmount,
+        status,
+        ...(paidAt ? { paidAt } : {}),
+        ...(cleanNote ? { note: cleanNote } : {}),
+      };
+
+      const others = latestCardStatementsRef.current.filter(
+        (s) => !(s.cardId === payload.cardId && s.cycleKey === payload.cycleKey)
+      );
+      commitLocalCardStatements([record, ...others]);
+      return record;
+    },
+    [commitLocalCardStatements]
+  );
+
+  const recordCardStatementPayment = useCallback(
+    (params: {
+      cardId: string;
+      cycleKey: string;
+      cutoffDate: string;
+      dueDate: string;
+      effectiveCycleAmount: number;
+      paymentAmount: number;
+      markFullyPaid?: boolean;
+      note?: string;
+    }): CardStatement => {
+      const now = new Date();
+      const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const existing = latestCardStatementsRef.current.find(
+        (s) => s.cardId === params.cardId && s.cycleKey === params.cycleKey
+      );
+      const cleanEffective = Math.max(0, Math.round(params.effectiveCycleAmount * 100) / 100);
+      const cleanPayment = Math.max(0, Math.round(params.paymentAmount * 100) / 100);
+      const prevPaid = existing?.paidAmount ?? 0;
+      const nextPaid = params.markFullyPaid
+        ? Math.max(prevPaid + cleanPayment, cleanEffective)
+        : Math.round((prevPaid + cleanPayment) * 100) / 100;
+      const isPaid = params.markFullyPaid || nextPaid >= cleanEffective - 0.005;
+
+      const record: CardStatement = {
+        id: existing?.id ?? `stmt-${params.cardId}-${params.cycleKey}`,
+        cardId: params.cardId,
+        cycleKey: params.cycleKey,
+        cutoffDate: existing?.cutoffDate ?? params.cutoffDate,
+        dueDate: existing?.dueDate ?? params.dueDate,
+        statementAmount: existing ? existing.statementAmount : cleanEffective,
+        mode: existing ? existing.mode : 'override',
+        paidAmount: Math.min(100000000, Math.max(0, Math.round(nextPaid * 100) / 100)),
+        status: isPaid ? 'paid' : 'pending',
+        paidAt: todayISO,
+        ...(cleanSingleLine(params.note ?? existing?.note, 140)
+          ? { note: cleanSingleLine(params.note ?? existing?.note, 140) }
+          : {}),
+      };
+
+      const others = latestCardStatementsRef.current.filter(
+        (s) => !(s.cardId === params.cardId && s.cycleKey === params.cycleKey)
+      );
+      commitLocalCardStatements([record, ...others]);
+      return record;
+    },
+    [commitLocalCardStatements]
+  );
+
+  const markCardStatementStatus = useCallback(
+    (params: {
+      cardId: string;
+      cycleKey: string;
+      cutoffDate: string;
+      dueDate: string;
+      effectiveCycleAmount: number;
+      status: CardStatementStatus;
+    }): CardStatement => {
+      const now = new Date();
+      const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const existing = latestCardStatementsRef.current.find(
+        (s) => s.cardId === params.cardId && s.cycleKey === params.cycleKey
+      );
+      const cleanEffective = Math.max(0, Math.round(params.effectiveCycleAmount * 100) / 100);
+      const isPaid = params.status === 'paid';
+
+      const record: CardStatement = {
+        id: existing?.id ?? `stmt-${params.cardId}-${params.cycleKey}`,
+        cardId: params.cardId,
+        cycleKey: params.cycleKey,
+        cutoffDate: existing?.cutoffDate ?? params.cutoffDate,
+        dueDate: existing?.dueDate ?? params.dueDate,
+        statementAmount: existing ? existing.statementAmount : cleanEffective,
+        mode: existing ? existing.mode : 'override',
+        paidAmount: isPaid ? cleanEffective : 0,
+        status: isPaid ? 'paid' : 'pending',
+        ...(isPaid ? { paidAt: todayISO } : {}),
+        ...(existing?.note ? { note: existing.note } : {}),
+      };
+
+      const others = latestCardStatementsRef.current.filter(
+        (s) => !(s.cardId === params.cardId && s.cycleKey === params.cycleKey)
+      );
+      commitLocalCardStatements([record, ...others]);
+      return record;
+    },
+    [commitLocalCardStatements]
+  );
+
+  const deleteCardStatement = useCallback(
+    (cardId: string, cycleKey: string) => {
+      const next = latestCardStatementsRef.current.filter(
+        (s) => !(s.cardId === cardId && s.cycleKey === cycleKey)
+      );
+      commitLocalCardStatements(next);
+    },
+    [commitLocalCardStatements]
   );
 
   const importState = useCallback(
@@ -1617,6 +1926,7 @@ export function useFinanceStore() {
     addTransactionsBulk,
     updateTransaction,
     deleteTransaction,
+    restoreTransaction,
     addCard,
     addCardsBulk,
     updateCard,
@@ -1628,6 +1938,10 @@ export function useFinanceStore() {
     saveBudgetItem,
     deleteBudgetItem,
     restoreBudgetItem,
+    saveCardStatement,
+    recordCardStatementPayment,
+    markCardStatementStatus,
+    deleteCardStatement,
     importState,
     loadSeedData,
     resetAllData,
