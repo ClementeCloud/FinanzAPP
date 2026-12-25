@@ -1,0 +1,332 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// 1. Collection transactions/{transactionId}:
+//    - ownerId: string (required, immutable, 1..128 chars, == request.auth.uid)
+//    - type: string (required, 'expense' | 'income')
+//    - amount: number (required, > 0 && <= 100000000)
+//    - description: string (required, 1..100 chars)
+//    - category: string (required, 1..40 chars for expense [built-in or custom]; 'Nómina'|'Extra' for income)
+//    - date: string (required, YYYY-MM-DD)
+//    - paymentMethodId: string (required, 1..64 chars)
+//    - isMsi: bool (optional; when true requires type == 'expense', paymentMethodId != 'debit', and valid msiMonths)
+//    - msiMonths: int (optional; when present requires isMsi == true and value in [3, 6, 9, 12, 18])
+// 2. Collection cards/{cardId}:
+//    - ownerId: string (required, immutable, 1..128 chars, == request.auth.uid)
+//    - name, bank, color, limit, cutoffDay, paymentDueDay (required)
+//    - bankTemplateId, last4, hideLast4, network, finish, customGradient, nickname, customImageUrl, showTextOverlay (optional)
+// 3. Collection subscriptions/{subscriptionId}:
+//    - ownerId, serviceId, name, category, amount, cycle, billingDay, paymentMethodId, color, badgeText, active (required)
+//    - currency, platformId, planId, planName, logoSlug, customLogoUrl (optional)
+//    - isShared, splitCount (2..10), splitMembers (list <= 6, element-validated)
+//    - isTrial, trialEndDate (YYYY-MM-DD)
+//    - priceHistory (list <= 5, element-validated)
+//    - ignoredCatalogPrice, markedForCancel
+// 4. Collection budgets/{userId} (legacy container, read/delete-only for migration) + O(1) subcollections:
+//    - budgets/{userId}/items/{itemId}:
+//      * id: string (required, == itemId, 1..64 non-newline chars)
+//      * category: string (required, 1..40 non-newline chars)
+//      * limit: number (required, > 0 && <= 100000000)
+//      * type: optional string ('fixed' | 'variable'; defaults to 'variable' when omitted)
+//      * dueDay: optional int (1..31; only allowed when type == 'fixed')
+//      * color: optional hex string (#RRGGBB)
+//      * icon: optional string (14 allowed BudgetIconKey values)
+//    - budgets/{userId}/customCategories/{catId}:
+//      * name: string (required, 1..40 non-newline chars)
+//      * color: string (required, hex #RRGGBB)
+//      * icon: string (required, 14 allowed BudgetIconKey values)
+//
+// Access Matrix:
+// - transactions/{transactionId}: get/list/delete: owner only; create/update: owner + immutable ownerId + isValidTransaction.
+// - cards/{cardId}: get/list/delete: owner only; create/update: owner + immutable ownerId + isValidCard.
+// - subscriptions/{subscriptionId}: get/list/delete: owner only; create/update: owner + immutable ownerId + isValidSubscription.
+// - budgets/{userId}: get/delete: isOwner(userId) (legacy migration only); list/create/update: denied.
+// - budgets/{userId}/items/{itemId}: get/list/delete: isOwner(userId); create/update: isOwner(userId) + isValidBudgetItemDoc.
+// - budgets/{userId}/customCategories/{catId}: get/list/delete: isOwner(userId); create/update: isOwner(userId) + isValidCustomCategory.
+// - All other paths: denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidOwnerId(uid) {
+      return uid is string && uid.size() > 0 && uid.size() <= 128;
+    }
+
+    function isValidCalendarDate(val) {
+      return val is string
+        && val.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
+    }
+
+    function isValidHexColor(val) {
+      return val is string && val.matches('^#[0-9A-Fa-f]{6}$');
+    }
+
+    function isValidHttpUrl(val) {
+      return val is string && val.size() <= 500 && val.matches('^https?://[^\\s]+$');
+    }
+
+    function isValidSplitMemberMap(item) {
+      let id = item.get('id', '');
+      let name = item.get('name', '');
+      let paid = item.get('paidMonthKey', '2000-01');
+      return item.keys().hasOnly(['id', 'name', 'paidMonthKey'])
+        && id is string && id.matches('^[^\\r\\n]{1,40}$')
+        && name is string && name.matches('^[^\\r\\n]{1,32}$')
+        && paid is string && paid.matches('^[0-9]{4}-(0[1-9]|1[0-2])$');
+    }
+
+    function isValidSplitMember(item) {
+      return item is map && isValidSplitMemberMap(item);
+    }
+
+    function isValidSplitMembers(arr, n) {
+      return n <= 6
+        && (n <= 0 || isValidSplitMember(arr[0]))
+        && (n <= 1 || isValidSplitMember(arr[1]))
+        && (n <= 2 || isValidSplitMember(arr[2]))
+        && (n <= 3 || isValidSplitMember(arr[3]))
+        && (n <= 4 || isValidSplitMember(arr[4]))
+        && (n <= 5 || isValidSplitMember(arr[5]));
+    }
+
+    function isValidPriceHistoryEntryMap(item) {
+      let price = item.get('price', 0);
+      let cur = item.get('currency', '');
+      let dt = item.get('changedAt', '');
+      return item.size() == 3
+        && price is number && price > 0 && price <= 100000000
+        && (cur == 'MXN' || cur == 'USD')
+        && isValidCalendarDate(dt);
+    }
+
+    function isValidPriceHistoryEntry(item) {
+      return item is map && isValidPriceHistoryEntryMap(item);
+    }
+
+    function isValidPriceHistory(arr, n) {
+      return n <= 5
+        && (n <= 0 || isValidPriceHistoryEntry(arr[0]))
+        && (n <= 1 || isValidPriceHistoryEntry(arr[1]))
+        && (n <= 2 || isValidPriceHistoryEntry(arr[2]))
+        && (n <= 3 || isValidPriceHistoryEntry(arr[3]))
+        && (n <= 4 || isValidPriceHistoryEntry(arr[4]));
+    }
+
+    function isValidBudgetItemDoc(item, itemId) {
+      let id = item.get('id', '');
+      let cat = item.get('category', '');
+      let lim = item.get('limit', 0);
+      let col = item.get('color', '#000000');
+      let ico = item.get('icon', 'tag');
+      return item is map
+        && item.keys().hasOnly(['id', 'category', 'limit', 'type', 'dueDay', 'color', 'icon'])
+        && id is string && id == itemId && id.matches('^[^\\r\\n]{1,64}$')
+        && cat is string && cat.matches('^[^\\r\\n]{1,40}$')
+        && lim is number && lim > 0 && lim <= 100000000
+        && (
+          item.get('type', 'variable') == 'fixed'
+            ? (!('dueDay' in item) || (item.dueDay is int && item.dueDay >= 1 && item.dueDay <= 31))
+            : (item.get('type', 'variable') == 'variable' && !('dueDay' in item))
+        )
+        && col is string && col.matches('^#[0-9A-Fa-f]{6}$')
+        && ico is string && ico.matches('^(cart|utensils|car|dumbbell|zap|film|heart|tag|home|plane|paw|gift|graduation|sparkles)$');
+    }
+
+    function isValidCustomCategory(item) {
+      let name = item.get('name', '');
+      let col = item.get('color', '');
+      let ico = item.get('icon', '');
+      return item is map
+        && item.size() == 3
+        && item.keys().hasOnly(['name', 'color', 'icon'])
+        && name is string && name.matches('^[^\\r\\n]{1,40}$')
+        && col is string && col.matches('^#[0-9A-Fa-f]{6}$')
+        && ico is string && ico.matches('^(cart|utensils|car|dumbbell|zap|film|heart|tag|home|plane|paw|gift|graduation|sparkles)$');
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll([
+          'ownerId', 'type', 'amount', 'description', 'category', 'date', 'paymentMethodId'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'type', 'amount', 'description', 'category', 'date', 'paymentMethodId', 'isMsi', 'msiMonths'
+        ])
+        && isValidOwnerId(data.ownerId)
+        && data.type in ['expense', 'income']
+        && data.amount is number && data.amount > 0 && data.amount <= 100000000
+        && data.description is string && data.description.size() > 0 && data.description.size() <= 100
+        && (
+          (data.type == 'expense' && data.category is string && data.category.size() > 0 && data.category.size() <= 40)
+          || (data.type == 'income' && data.category in ['Nómina', 'Extra'])
+        )
+        && isValidCalendarDate(data.date)
+        && data.paymentMethodId is string && data.paymentMethodId.size() > 0 && data.paymentMethodId.size() <= 64
+        && (data.type == 'expense' || data.paymentMethodId == 'debit')
+        && (!('isMsi' in data) || data.isMsi is bool)
+        && (
+          (data.get('isMsi', false) == false && !('msiMonths' in data))
+          || (
+            data.get('isMsi', false) == true
+            && data.type == 'expense'
+            && data.paymentMethodId != 'debit'
+            && 'msiMonths' in data
+            && data.msiMonths is int
+            && data.msiMonths in [3, 6, 9, 12, 18]
+          )
+        );
+    }
+
+    function isValidCard(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'bank', 'color', 'limit', 'cutoffDay', 'paymentDueDay'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'bank', 'color', 'limit', 'cutoffDay', 'paymentDueDay',
+          'bankTemplateId', 'last4', 'hideLast4', 'network', 'finish', 'customGradient', 'nickname',
+          'customImageUrl', 'showTextOverlay'
+        ])
+        && isValidOwnerId(data.ownerId)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 50
+        && data.bank is string && data.bank.size() > 0 && data.bank.size() <= 50
+        && data.color in ['obsidian', 'ocean', 'emerald', 'ruby', 'gold', 'titanium']
+        && data.limit is number && data.limit > 0 && data.limit <= 100000000
+        && data.cutoffDay is int && data.cutoffDay >= 1 && data.cutoffDay <= 31
+        && data.paymentDueDay is int && data.paymentDueDay >= 1 && data.paymentDueDay <= 31
+        && (!('bankTemplateId' in data) || (data.bankTemplateId is string && data.bankTemplateId.size() > 0 && data.bankTemplateId.size() <= 40))
+        && (!('last4' in data) || (data.last4 is string && data.last4.matches('^[0-9]{4}$')))
+        && (!('hideLast4' in data) || data.hideLast4 is bool)
+        && (!('network' in data) || data.network in ['visa', 'mastercard', 'amex'])
+        && (!('finish' in data) || data.finish in ['matte', 'metallic'])
+        && (!('customGradient' in data) || (data.customGradient is string && data.customGradient.size() > 0 && data.customGradient.size() <= 180))
+        && (!('nickname' in data) || (data.nickname is string && data.nickname.size() > 0 && data.nickname.size() <= 40))
+        && (!('customImageUrl' in data) || isValidHttpUrl(data.customImageUrl))
+        && (!('showTextOverlay' in data) || data.showTextOverlay is bool);
+    }
+
+    function isValidSubscription(data) {
+      let shared = data.get('isShared', false);
+      let trial = data.get('isTrial', false);
+      let icp = data.get('ignoredCatalogPrice', 1);
+      let plat = data.get('platformId', 'a');
+      let pid = data.get('planId', 'a');
+      let pname = data.get('planName', 'a');
+      let slug = data.get('logoSlug', 'a');
+      let sm = data.get('splitMembers', []);
+      let ph = data.get('priceHistory', []);
+      return data.keys().hasAll([
+          'ownerId', 'serviceId', 'name', 'category', 'amount', 'cycle',
+          'billingDay', 'paymentMethodId', 'color', 'badgeText', 'active'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'serviceId', 'name', 'category', 'amount', 'cycle',
+          'billingDay', 'paymentMethodId', 'color', 'badgeText', 'active',
+          'currency', 'platformId', 'planId', 'planName', 'logoSlug', 'customLogoUrl',
+          'isShared', 'splitCount', 'splitMembers', 'isTrial', 'trialEndDate',
+          'priceHistory', 'ignoredCatalogPrice', 'markedForCancel'
+        ])
+        && data.serviceId is string && data.serviceId.matches('^[^\\r\\n]{1,40}$')
+        && data.name is string && data.name.matches('^[^\\r\\n]{1,50}$')
+        && data.category in ['video', 'music_gaming', 'cloud_ai', 'other']
+        && data.amount is number && data.amount > 0 && data.amount <= 100000000
+        && data.cycle in ['monthly', 'annual']
+        && data.billingDay is int && data.billingDay >= 1 && data.billingDay <= 31
+        && data.paymentMethodId is string && data.paymentMethodId.matches('^[^\\r\\n]{1,64}$')
+        && isValidHexColor(data.color)
+        && data.badgeText is string && data.badgeText.matches('^[^\\r\\n]{1,6}$')
+        && data.active is bool
+        && data.get('currency', 'MXN') in ['MXN', 'USD']
+        && plat is string && plat.matches('^[^\\r\\n]{1,40}$')
+        && pid is string && pid.matches('^[^\\r\\n]{1,60}$')
+        && pname is string && pname.matches('^[^\\r\\n]{1,60}$')
+        && slug is string && slug.matches('^[a-z0-9-]{1,40}$')
+        && isValidHttpUrl(data.get('customLogoUrl', 'https://a'))
+        && shared is bool
+        && (
+          shared
+            ? (
+              'splitCount' in data
+              && data.splitCount is int && data.splitCount >= 2 && data.splitCount <= 10
+              && sm is list && isValidSplitMembers(sm, sm.size())
+            )
+            : (!('splitCount' in data) && !('splitMembers' in data))
+        )
+        && trial is bool
+        && (
+          trial
+            ? isValidCalendarDate(data.get('trialEndDate', ''))
+            : !('trialEndDate' in data)
+        )
+        && ph is list && isValidPriceHistory(ph, ph.size())
+        && icp is number && icp > 0 && icp <= 100000000
+        && data.get('markedForCancel', false) is bool;
+    }
+
+    match /transactions/{transactionId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.get('ownerId', '') == request.auth.uid
+        && isValidTransaction(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId'])
+        && isValidTransaction(request.resource.data);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /cards/{cardId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.get('ownerId', '') == request.auth.uid
+        && isValidCard(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId'])
+        && isValidCard(request.resource.data);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /subscriptions/{subscriptionId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.get('ownerId', '') == request.auth.uid
+        && isValidSubscription(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.get('ownerId', '') == request.auth.uid
+        && isValidSubscription(request.resource.data);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /budgets/{userId} {
+      allow get, delete: if isOwner(userId);
+      allow list, create, update: if false;
+
+      match /items/{itemId} {
+        allow get, list, delete: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && isValidBudgetItemDoc(request.resource.data, itemId);
+      }
+
+      match /customCategories/{catId} {
+        allow get, list, delete: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && isValidCustomCategory(request.resource.data);
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

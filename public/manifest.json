@@ -1,0 +1,33 @@
+{
+  "name": "Money",
+  "short_name": "Money",
+  "description": "App de finanzas personales para iPhone: balance mensual, gastos, Apple Wallet de tarjetas, MSI, suscripciones y presupuestos en MXN.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "lang": "es-MX",
+  "categories": ["finance", "productivity"],
+  "icons": [
+    {
+      "src": "/icon-dark-180.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-dark-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-dark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

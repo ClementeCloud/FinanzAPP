@@ -1,0 +1,534 @@
+{
+  "version": "2026.12.1",
+  "lastUpdated": "2026-12-24",
+  "platforms": [
+    {
+      "id": "netflix",
+      "name": "Netflix",
+      "category": "Video",
+      "brandColor": "#E50914",
+      "logoSlug": "netflix",
+      "badgeText": "N",
+      "plans": [
+        {
+          "id": "netflix-ads",
+          "name": "Estándar con anuncios",
+          "monthlyPriceMXN": 139,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "1080p · 2 pantallas · con anuncios"
+        },
+        {
+          "id": "netflix-standard",
+          "name": "Estándar",
+          "monthlyPriceMXN": 269,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "1080p sin anuncios · 2 pantallas"
+        },
+        {
+          "id": "netflix-premium",
+          "name": "Premium",
+          "monthlyPriceMXN": 369,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "4K Ultra HD + HDR · 4 pantallas"
+        }
+      ]
+    },
+    {
+      "id": "disney-plus",
+      "name": "Disney+",
+      "category": "Video",
+      "brandColor": "#113CCF",
+      "logoSlug": "disneyplus",
+      "badgeText": "D+",
+      "plans": [
+        {
+          "id": "disney-ads",
+          "name": "Estándar con anuncios",
+          "monthlyPriceMXN": 159,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "1080p · 2 pantallas · con anuncios"
+        },
+        {
+          "id": "disney-standard",
+          "name": "Estándar",
+          "monthlyPriceMXN": 249,
+          "annualPriceMXN": 2089,
+          "currency": "MXN",
+          "features": "1080p sin anuncios · 2 pantallas"
+        },
+        {
+          "id": "disney-premium",
+          "name": "Premium",
+          "monthlyPriceMXN": 339,
+          "annualPriceMXN": 2849,
+          "currency": "MXN",
+          "features": "4K + Dolby Atmos · ESPN · 4 pantallas"
+        }
+      ]
+    },
+    {
+      "id": "hbo-max",
+      "name": "HBO Max",
+      "category": "Video",
+      "brandColor": "#002BE7",
+      "logoSlug": "hbo",
+      "badgeText": "Max",
+      "plans": [
+        {
+          "id": "max-basic-ads",
+          "name": "Básico con anuncios",
+          "monthlyPriceMXN": 179,
+          "annualPriceMXN": 1499,
+          "currency": "MXN",
+          "features": "Full HD · 2 dispositivos · con anuncios"
+        },
+        {
+          "id": "max-standard",
+          "name": "Estándar",
+          "monthlyPriceMXN": 239,
+          "annualPriceMXN": 2149,
+          "currency": "MXN",
+          "features": "Full HD sin anuncios · 30 descargas"
+        },
+        {
+          "id": "max-platinum",
+          "name": "Platino",
+          "monthlyPriceMXN": 339,
+          "annualPriceMXN": 2869,
+          "currency": "MXN",
+          "features": "4K Ultra HD + Atmos · 4 dispositivos"
+        }
+      ]
+    },
+    {
+      "id": "amazon-prime",
+      "name": "Amazon Prime",
+      "category": "Video",
+      "brandColor": "#00A8E1",
+      "logoSlug": "amazonprime",
+      "badgeText": "PV",
+      "plans": [
+        {
+          "id": "prime-standard",
+          "name": "Membresía Prime",
+          "monthlyPriceMXN": 129,
+          "annualPriceMXN": 949,
+          "currency": "MXN",
+          "features": "Envíos gratis · Prime Video · Prime Music"
+        }
+      ]
+    },
+    {
+      "id": "apple-tv",
+      "name": "Apple TV+",
+      "category": "Video",
+      "brandColor": "#1C1C1E",
+      "logoSlug": "appletv",
+      "badgeText": "tv+",
+      "plans": [
+        {
+          "id": "appletv-standard",
+          "name": "Estándar",
+          "monthlyPriceMXN": 199,
+          "annualPriceMXN": 1999,
+          "currency": "MXN",
+          "features": "4K HDR · Hasta 6 familiares"
+        }
+      ]
+    },
+    {
+      "id": "paramount-plus",
+      "name": "Paramount+",
+      "category": "Video",
+      "brandColor": "#0064FF",
+      "logoSlug": "paramountplus",
+      "badgeText": "P+",
+      "plans": [
+        {
+          "id": "paramount-standard",
+          "name": "Estándar",
+          "monthlyPriceMXN": 149,
+          "annualPriceMXN": 1339,
+          "currency": "MXN",
+          "features": "Full HD · 2 dispositivos simultáneos"
+        },
+        {
+          "id": "paramount-premium",
+          "name": "Premium",
+          "monthlyPriceMXN": 199,
+          "annualPriceMXN": 1799,
+          "currency": "MXN",
+          "features": "4K UHD · 4 dispositivos simultáneos"
+        }
+      ]
+    },
+    {
+      "id": "vix",
+      "name": "ViX",
+      "category": "Video",
+      "brandColor": "#FF5500",
+      "logoSlug": "vix",
+      "badgeText": "ViX",
+      "plans": [
+        {
+          "id": "vix-premium",
+          "name": "Premium",
+          "monthlyPriceMXN": 149,
+          "annualPriceMXN": 1199,
+          "currency": "MXN",
+          "features": "Liga MX en vivo · series y cine"
+        }
+      ]
+    },
+    {
+      "id": "crunchyroll",
+      "name": "Crunchyroll",
+      "category": "Video",
+      "brandColor": "#F47521",
+      "logoSlug": "crunchyroll",
+      "badgeText": "CR",
+      "plans": [
+        {
+          "id": "crunchyroll-fan",
+          "name": "Fan",
+          "monthlyPriceMXN": 129,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Sin anuncios · 1 dispositivo"
+        },
+        {
+          "id": "crunchyroll-megafan",
+          "name": "Mega Fan",
+          "monthlyPriceMXN": 159,
+          "annualPriceMXN": 1499,
+          "currency": "MXN",
+          "features": "4 dispositivos · descargas offline"
+        }
+      ]
+    },
+    {
+      "id": "spotify",
+      "name": "Spotify",
+      "category": "Música",
+      "brandColor": "#1DB954",
+      "logoSlug": "spotify",
+      "badgeText": "S",
+      "plans": [
+        {
+          "id": "spotify-individual",
+          "name": "Individual",
+          "monthlyPriceMXN": 139,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "1 cuenta sin anuncios · modo offline"
+        },
+        {
+          "id": "spotify-duo",
+          "name": "Duo",
+          "monthlyPriceMXN": 169,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "2 cuentas en el mismo domicilio"
+        },
+        {
+          "id": "spotify-family",
+          "name": "Familiar",
+          "monthlyPriceMXN": 199,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Familiar · hasta 6 cuentas"
+        }
+      ]
+    },
+    {
+      "id": "apple-music",
+      "name": "Apple Music",
+      "category": "Música",
+      "brandColor": "#FA243C",
+      "logoSlug": "applemusic",
+      "badgeText": "♫",
+      "plans": [
+        {
+          "id": "applemusic-student",
+          "name": "Estudiante",
+          "monthlyPriceMXN": 75,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Audio Lossless · incluye Apple TV+"
+        },
+        {
+          "id": "applemusic-individual",
+          "name": "Individual",
+          "monthlyPriceMXN": 139,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Audio Espacial + Lossless · 1 cuenta"
+        },
+        {
+          "id": "applemusic-family",
+          "name": "Familiar",
+          "monthlyPriceMXN": 239,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Familiar · hasta 6 cuentas"
+        }
+      ]
+    },
+    {
+      "id": "youtube-premium",
+      "name": "YouTube Premium",
+      "category": "Música",
+      "brandColor": "#FF0000",
+      "logoSlug": "youtube",
+      "badgeText": "YT",
+      "plans": [
+        {
+          "id": "yt-individual",
+          "name": "Individual",
+          "monthlyPriceMXN": 159,
+          "annualPriceMXN": 1590,
+          "currency": "MXN",
+          "features": "Sin anuncios · YouTube Music · 2º plano"
+        },
+        {
+          "id": "yt-family",
+          "name": "Familiar",
+          "monthlyPriceMXN": 279,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Familiar · hasta 5 cuentas"
+        }
+      ]
+    },
+    {
+      "id": "icloud",
+      "name": "iCloud+",
+      "category": "Nube/IA",
+      "brandColor": "#007AFF",
+      "logoSlug": "icloud",
+      "badgeText": "iC+",
+      "plans": [
+        {
+          "id": "icloud-50gb",
+          "name": "50 GB",
+          "monthlyPriceMXN": 17,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "50 GB · Private Relay · Ocultar correo"
+        },
+        {
+          "id": "icloud-200gb",
+          "name": "200 GB",
+          "monthlyPriceMXN": 49,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "200 GB · compartir hasta con 5 familiares"
+        },
+        {
+          "id": "icloud-2tb",
+          "name": "2 TB",
+          "monthlyPriceMXN": 199,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "2 TB · video seguro HomeKit ilimitado"
+        }
+      ]
+    },
+    {
+      "id": "google-one",
+      "name": "Google AI Pro / One",
+      "category": "Nube/IA",
+      "brandColor": "#4285F4",
+      "logoSlug": "google",
+      "badgeText": "G1",
+      "plans": [
+        {
+          "id": "google-one-100gb",
+          "name": "Básico 100 GB",
+          "monthlyPriceMXN": 39,
+          "annualPriceMXN": 390,
+          "currency": "MXN",
+          "features": "100 GB en Drive, Gmail y Fotos"
+        },
+        {
+          "id": "google-one-200gb",
+          "name": "Estándar 200 GB",
+          "monthlyPriceMXN": 59,
+          "annualPriceMXN": 590,
+          "currency": "MXN",
+          "features": "200 GB · compartir hasta 5 personas"
+        },
+        {
+          "id": "google-ai-pro",
+          "name": "Google AI Pro (2 TB)",
+          "monthlyPriceMXN": 395,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Gemini Pro · 2 TB en la nube"
+        }
+      ]
+    },
+    {
+      "id": "chatgpt-plus",
+      "name": "ChatGPT Plus",
+      "category": "Nube/IA",
+      "brandColor": "#10A37F",
+      "logoSlug": "openai",
+      "badgeText": "AI",
+      "plans": [
+        {
+          "id": "chatgpt-plus-usd",
+          "name": "Plus ($20 USD)",
+          "monthlyPriceMXN": 20,
+          "annualPriceMXN": null,
+          "currency": "USD",
+          "features": "Cobro en USD · acceso prioritario y modelos avanzados"
+        }
+      ]
+    },
+    {
+      "id": "apple-one",
+      "name": "Apple One",
+      "category": "Nube/IA",
+      "brandColor": "#2C2C2E",
+      "logoSlug": "apple",
+      "badgeText": "One",
+      "plans": [
+        {
+          "id": "appleone-individual",
+          "name": "Individual",
+          "monthlyPriceMXN": 249,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Music · TV+ · Arcade · 50 GB iCloud+"
+        },
+        {
+          "id": "appleone-family",
+          "name": "Familiar",
+          "monthlyPriceMXN": 329,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Hasta 6 personas · 200 GB iCloud+"
+        }
+      ]
+    },
+    {
+      "id": "xbox-game-pass",
+      "name": "Xbox Game Pass",
+      "category": "Gaming",
+      "brandColor": "#107C10",
+      "logoSlug": "xbox",
+      "badgeText": "XB",
+      "plans": [
+        {
+          "id": "xbox-core",
+          "name": "Core",
+          "monthlyPriceMXN": 169,
+          "annualPriceMXN": 1199,
+          "currency": "MXN",
+          "features": "Multijugador online · catálogo base"
+        },
+        {
+          "id": "xbox-ultimate",
+          "name": "Ultimate",
+          "monthlyPriceMXN": 299,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Consola + PC + Cloud · EA Play"
+        }
+      ]
+    },
+    {
+      "id": "ps-plus",
+      "name": "PlayStation Plus",
+      "category": "Gaming",
+      "brandColor": "#003791",
+      "logoSlug": "playstation",
+      "badgeText": "PS",
+      "plans": [
+        {
+          "id": "psplus-essential",
+          "name": "Essential",
+          "monthlyPriceMXN": 159,
+          "annualPriceMXN": 1249,
+          "currency": "MXN",
+          "features": "Online + juegos mensuales"
+        },
+        {
+          "id": "psplus-extra",
+          "name": "Extra",
+          "monthlyPriceMXN": 239,
+          "annualPriceMXN": 2129,
+          "currency": "MXN",
+          "features": "Catálogo de cientos de juegos PS4/PS5"
+        }
+      ]
+    },
+    {
+      "id": "nintendo-online",
+      "name": "Nintendo Switch Online",
+      "category": "Gaming",
+      "brandColor": "#E60012",
+      "logoSlug": "nintendoswitch",
+      "badgeText": "NS",
+      "plans": [
+        {
+          "id": "nintendo-individual",
+          "name": "Individual",
+          "monthlyPriceMXN": 79,
+          "annualPriceMXN": 499,
+          "currency": "MXN",
+          "features": "Juego en línea · clásicos NES/SNES"
+        },
+        {
+          "id": "nintendo-family",
+          "name": "Familiar",
+          "monthlyPriceMXN": 99,
+          "annualPriceMXN": 899,
+          "currency": "MXN",
+          "features": "Familiar · hasta 8 cuentas"
+        }
+      ]
+    },
+    {
+      "id": "gimnasio",
+      "name": "Gimnasio",
+      "category": "Otros",
+      "brandColor": "#0EA5E9",
+      "logoSlug": "strava",
+      "badgeText": "GYM",
+      "plans": [
+        {
+          "id": "gym-black",
+          "name": "Plan Black",
+          "monthlyPriceMXN": 699,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Acceso multisucursal · invitados"
+        }
+      ]
+    },
+    {
+      "id": "telefonia",
+      "name": "Telefonía / Internet",
+      "category": "Otros",
+      "brandColor": "#14B8A6",
+      "logoSlug": "speedtest",
+      "badgeText": "NET",
+      "plans": [
+        {
+          "id": "tel-plan-base",
+          "name": "Plan mensual",
+          "monthlyPriceMXN": 599,
+          "annualPriceMXN": null,
+          "currency": "MXN",
+          "features": "Fibra óptica o plan móvil"
+        }
+      ]
+    }
+  ]
+}

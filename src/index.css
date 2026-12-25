@@ -1,0 +1,518 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  /* Apple Finance Surface & Ink Tokens */
+  --bg-canvas: light-dark(#f2f2f7, #000000);
+  --bg-outer: light-dark(#e5e5ea, #070709);
+  --bg-surface: light-dark(#ffffff, #141416);
+  --bg-elevated: light-dark(#ffffff, #1c1c1e);
+  --bg-grouped: light-dark(#ececf1, #242428);
+  --bg-chrome: light-dark(rgba(242, 242, 247, 0.84), rgba(14, 14, 16, 0.84));
+  --bg-card-subtle: light-dark(#f7f7fa, #19191d);
+
+  --border-hairline: light-dark(rgba(0, 0, 0, 0.055), rgba(255, 255, 255, 0.06));
+  --border-strong: light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.14));
+
+  --text-primary: light-dark(#111114, #f5f5f7);
+  --text-secondary: light-dark(#5c5c63, #98989f);
+  --text-tertiary: light-dark(#8e8e93, #636369);
+
+  --accent: light-dark(#007aff, #0a84ff);
+  --accent-hover: light-dark(#0066d6, #359bff);
+  --accent-soft: light-dark(rgba(0, 122, 255, 0.11), rgba(10, 132, 255, 0.18));
+
+  --positive: light-dark(#1e8e3e, #30d158);
+  --positive-soft: light-dark(rgba(30, 142, 62, 0.12), rgba(48, 209, 88, 0.16));
+
+  --warning: light-dark(#c66f00, #ff9f0a);
+  --warning-soft: light-dark(rgba(198, 111, 0, 0.12), rgba(255, 159, 10, 0.17));
+
+  --danger: light-dark(#d70015, #ff453a);
+  --danger-soft: light-dark(rgba(215, 0, 21, 0.11), rgba(255, 69, 58, 0.17));
+
+  /* High-Contrast Intuitive Action Button Tokens */
+  --btn-primary-bg: light-dark(#111114, #f5f5f7);
+  --btn-primary-fg: light-dark(#ffffff, #0a0a0c);
+  --btn-secondary-bg: light-dark(#ffffff, #1d1d22);
+  --btn-secondary-border: light-dark(rgba(0, 0, 0, 0.13), rgba(255, 255, 255, 0.14));
+
+  --shadow-card: light-dark(
+    0 1px 2px rgba(0, 0, 0, 0.03), 0 4px 16px rgba(0, 0, 0, 0.03),
+    0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 6px 20px rgba(0, 0, 0, 0.28)
+  );
+  --shadow-fab: light-dark(
+    0 10px 24px rgba(0, 122, 255, 0.34),
+    0 10px 28px rgba(10, 132, 255, 0.38)
+  );
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100dvh;
+  background-color: var(--bg-outer);
+  color: var(--text-primary);
+  font-family:
+    -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto,
+    Helvetica, Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: clip;
+}
+
+/* Mobile-first iPhone canvas shell */
+.ios-shell {
+  background-color: var(--bg-canvas);
+  min-height: 100dvh;
+  width: 100%;
+  max-width: 430px;
+  margin-inline: auto;
+  position: relative;
+  overflow-x: clip;
+}
+
+@media (min-width: 460px) {
+  .ios-shell {
+    box-shadow: 0 0 0 1px var(--border-hairline), 0 24px 64px rgba(0, 0, 0, 0.35);
+  }
+}
+
+/* Safe area helpers */
+.safe-top-header {
+  padding-top: max(12px, env(safe-area-inset-top));
+}
+
+.safe-bottom-nav {
+  padding-bottom: max(10px, env(safe-area-inset-bottom));
+}
+
+.safe-bottom-sheet {
+  padding-bottom: max(22px, env(safe-area-inset-bottom));
+}
+
+/* Surfaces & Hairlines */
+.surface-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card);
+}
+
+.surface-elevated {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+}
+
+.surface-grouped {
+  background-color: var(--bg-grouped);
+}
+
+.hairline-list > * + * {
+  border-top: 1px solid var(--border-hairline);
+}
+
+/* Minimalist Apple Header Icon Button (no heavy background circle, 44px coarse hit area) */
+.header-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: opacity 0.14s ease, transform 0.14s ease, color 0.14s ease;
+}
+
+.header-icon-btn::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+.header-icon-btn:active {
+  opacity: 0.55;
+  transform: scale(0.92);
+}
+
+.header-icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+[role="tablist"] [role="tab"] {
+  border: 1px solid transparent;
+}
+
+[role="tablist"] [role="tab"][aria-selected="true"] {
+  border-color: var(--border-hairline);
+}
+
+.ios-frosted {
+  background-color: var(--bg-chrome);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+}
+
+/* Intuitive Mobile-First Button Hierarchy (44px min touch target) */
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 44px;
+  padding-inline: 1rem;
+  border-radius: 14px;
+  font-size: 14.5px;
+  font-weight: 600;
+  background-color: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: transform 0.14s ease, opacity 0.14s ease;
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-primary:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 44px;
+  padding-inline: 0.875rem;
+  border-radius: 14px;
+  font-size: 13.5px;
+  font-weight: 600;
+  background-color: var(--btn-secondary-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--btn-secondary-border);
+  cursor: pointer;
+  transition: transform 0.14s ease, opacity 0.14s ease;
+}
+
+.btn-secondary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-secondary:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.btn-destructive {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  min-height: 44px;
+  padding-inline: 0.875rem;
+  border-radius: 14px;
+  font-size: 13.5px;
+  font-weight: 600;
+  background-color: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid rgba(255, 69, 58, 0.25);
+  cursor: pointer;
+  transition: transform 0.14s ease, opacity 0.14s ease;
+}
+
+.btn-destructive:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-destructive:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* Tabular numbers for financial clarity */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Privacy Mode Blur */
+.privacy-blur {
+  filter: blur(8px);
+  user-select: none;
+  pointer-events: none;
+}
+
+.money-transition {
+  transition: filter 0.22s ease;
+}
+
+/* Hide scrollbars on horizontal filter rails */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Native HTML <input type="checkbox" switch> */
+input[type="checkbox"][switch] {
+  accent-color: var(--positive);
+  margin: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+input[type="checkbox"][switch]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 999px;
+}
+
+/* Crisp iOS pill toggle appearance for non-Safari browsers upgraded by input-switch-polyfill */
+input[type="checkbox"][switch].switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  top: 0;
+  width: 48px;
+  height: 28px;
+  border-radius: 999px;
+  border: none;
+  box-shadow: none;
+  background-color: var(--border-strong);
+  transition: background-color 0.22s ease;
+}
+
+input[type="checkbox"][switch].switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background-color: #ffffff;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.24);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+input[type="checkbox"][switch].switch:checked {
+  background-color: var(--positive);
+  box-shadow: none;
+  border: none;
+}
+
+input[type="checkbox"][switch].switch:checked::before {
+  transform: translateX(20px);
+}
+
+/* Native Bottom Sheet <dialog> with modern top-layer animations & scroll containment */
+dialog.ios-sheet {
+  position: fixed;
+  inset: auto 0 0 0;
+  margin: auto auto 0 auto;
+  width: 100%;
+  max-width: 430px;
+  max-height: min(92dvh, 780px);
+  padding: 0;
+  border: none;
+  border-top-left-radius: 26px;
+  border-top-right-radius: 26px;
+  border-top: 1px solid var(--border-strong);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: 0 -16px 48px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+
+  /* Base (closed/exit) state */
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.28s;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-behavior: allow-discrete;
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(100%);
+  }
+}
+
+dialog.ios-sheet[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.ios-sheet:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.ios-sheet::backdrop {
+  background-color: rgba(0, 0, 0, 0);
+  backdrop-filter: blur(0px);
+  -webkit-backdrop-filter: blur(0px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  transition-property: background-color, backdrop-filter, display, overlay;
+  transition-duration: 0.28s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+}
+
+dialog.ios-sheet[open]:where(:not([data-closing])) {
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(0);
+
+    @starting-style {
+      transform: translateY(100%);
+    }
+  }
+
+  &::backdrop {
+    background-color: rgba(0, 0, 0, 0.56);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+
+    @starting-style {
+      background-color: rgba(0, 0, 0, 0);
+      backdrop-filter: blur(0px);
+      -webkit-backdrop-filter: blur(0px);
+    }
+  }
+}
+
+/* Native Centered Confirmation <dialog> */
+dialog.ios-alert {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(calc(100% - 40px), 330px);
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 20px;
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  overflow: hidden;
+
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: scale(0.94);
+  }
+}
+
+dialog.ios-alert[open] {
+  display: block;
+}
+
+dialog.ios-alert:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.ios-alert::backdrop {
+  background-color: rgba(0, 0, 0, 0);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  transition-property: background-color, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+}
+
+dialog.ios-alert[open]:where(:not([data-closing])) {
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: scale(1);
+
+    @starting-style {
+      transform: scale(0.94);
+    }
+  }
+
+  &::backdrop {
+    background-color: rgba(0, 0, 0, 0.6);
+
+    @starting-style {
+      background-color: rgba(0, 0, 0, 0);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.ios-sheet,
+  dialog.ios-alert,
+  dialog.ios-sheet::backdrop,
+  dialog.ios-alert::backdrop {
+    transition-duration: 0.1s;
+  }
+}
+
+/* Subtle view transition when switching tabs */
+@keyframes tabFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.tab-enter {
+  animation: tabFadeIn 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-enter {
+    animation: none;
+  }
+}
+
+/* Native date & select input polish */
+input[type="date"],
+select,
+input[type="text"],
+input[type="number"],
+input[type="search"] {
+  font: inherit;
+  color: var(--text-primary);
+}

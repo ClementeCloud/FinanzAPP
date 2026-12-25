@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="es-MX">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="manifest" href="/manifest.json" />
+    <link id="app-favicon" rel="icon" type="image/svg+xml" href="/icon-dark.svg" />
+    <link id="app-apple-touch-icon" rel="apple-touch-icon" sizes="180x180" href="/icon-dark-180.png" />
+    <script>
+      (function () {
+        try {
+          var stored =
+            localStorage.getItem('money_color_scheme') ||
+            localStorage.getItem('pulso_color_scheme');
+          var scheme = stored === 'light' || stored === 'dark' || stored === 'light dark' ? stored : 'dark';
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) meta.setAttribute('content', scheme);
+          var isDark =
+            scheme === 'dark' ||
+            (scheme === 'light dark' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var themeMeta = document.querySelector('meta[name="theme-color"]');
+          if (!themeMeta) {
+            themeMeta = document.createElement('meta');
+            themeMeta.name = 'theme-color';
+            document.head.appendChild(themeMeta);
+          }
+          themeMeta.content = isDark ? '#000000' : '#F2F2F7';
+
+          var storedIcon =
+            localStorage.getItem('money_app_icon') || localStorage.getItem('pulso_app_icon');
+          var iconVariant = storedIcon === 'light' ? 'light' : 'dark';
+          var fav = document.getElementById('app-favicon');
+          var appleIcon = document.getElementById('app-apple-touch-icon');
+          if (fav) fav.href = '/icon-' + iconVariant + '.svg';
+          if (appleIcon) appleIcon.href = '/icon-' + iconVariant + '-180.png';
+        } catch (e) {}
+      })();
+    </script>
+
+    <!-- iOS PWA Meta Tags -->
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Money" />
+    <meta name="format-detection" content="telephone=no" />
+    <meta
+      name="description"
+      content="Money — Finanzas personales, control de gastos, Apple Wallet de tarjetas de crédito, MSI, suscripciones y presupuestos en MXN."
+    />
+
+    <title>Money</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
