@@ -22,6 +22,8 @@ interface CardCycleDetailModalProps {
   onRegisterPayment: (cycle: CardBillingCycleSummary) => void;
   onTogglePaidStatus: (cycle: CardBillingCycleSummary, nextStatus: 'paid' | 'pending') => void;
   onEditTransaction: (tx: Transaction) => void;
+  onDeferCycleToMsi?: (cycle: CardBillingCycleSummary) => void;
+  onDeferTransactionToMsi?: (cycle: CardBillingCycleSummary, tx: Transaction) => void;
   onSelectLinkedService?: (svc: CycleLinkedService) => void;
 }
 
@@ -54,6 +56,8 @@ export function CardCycleDetailModal({
   onRegisterPayment,
   onTogglePaidStatus,
   onEditTransaction,
+  onDeferCycleToMsi,
+  onDeferTransactionToMsi,
   onSelectLinkedService,
 }: CardCycleDetailModalProps) {
   if (!cycle) return null;
@@ -317,6 +321,23 @@ export function CardCycleDetailModal({
           )}
         </div>
 
+        {!cycle.isOpen &&
+          cycle.status === 'pending' &&
+          cycle.remainingToPay > 0 &&
+          onDeferCycleToMsi && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onDeferCycleToMsi(cycle);
+              }}
+              className="btn-secondary w-full text-[13px]"
+            >
+              <Layers size={14} style={{ color: 'var(--accent)' }} />
+              Diferir a MSI
+            </button>
+          )}
+
         {/* Linked Subscriptions & Fixed Services in this Cycle */}
         {hasLinkedServices && (
           <div className="space-y-2 pt-1">
@@ -479,14 +500,14 @@ export function CardCycleDetailModal({
               ))}
 
               {cycle.regularTransactions.map((tx) => (
-                <li key={tx.id}>
+                <li key={tx.id} className="px-3.5 py-3 flex items-center gap-2.5">
                   <button
                     type="button"
                     onClick={() => {
                       onClose();
                       onEditTransaction(tx);
                     }}
-                    className="w-full px-3.5 py-3 flex items-center gap-2.5 text-left active:opacity-75 cursor-pointer"
+                    className="flex items-center gap-2.5 min-w-0 flex-1 text-left active:opacity-75 cursor-pointer"
                   >
                     <CategoryIcon
                       category={tx.category}
@@ -495,7 +516,7 @@ export function CardCycleDetailModal({
                     />
                     <div className="min-w-0 flex-1">
                       <p className="text-[13px] font-semibold truncate">{tx.description}</p>
-                      <p className="text-[11px] mt-0.5" style={{ color: 'var(--text-tertiary)' }}>
+                      <p className="text-[11px] mt-0.5 truncate" style={{ color: 'var(--text-tertiary)' }}>
                         {formatShortDate(tx.date)} · {tx.category}
                       </p>
                     </div>
@@ -505,6 +526,23 @@ export function CardCycleDetailModal({
                       className="text-[13px] font-semibold tabular-nums shrink-0"
                     />
                   </button>
+
+                  {!tx.isMsi && onDeferTransactionToMsi && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onDeferTransactionToMsi(cycle, tx);
+                      }}
+                      className="px-2.5 min-h-[30px] rounded-full text-[11px] font-semibold shrink-0 cursor-pointer active:scale-95"
+                      style={{
+                        backgroundColor: 'var(--accent-soft)',
+                        color: 'var(--accent)',
+                      }}
+                    >
+                      Diferir a MSI
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>

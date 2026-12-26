@@ -4,6 +4,8 @@ import {
   MSI_MIN_MONTHS,
   type BudgetItem,
   type CardStatement,
+  type CardStatementMode,
+  type CardStatementStatus,
   type CreditCard,
   type Subscription,
   type Transaction,
@@ -31,7 +33,7 @@ function diffDays(a: Date, b: Date): number {
   return Math.round((startOfDay(a).getTime() - startOfDay(b).getTime()) / MS_PER_DAY);
 }
 
-function roundMoney(value: number): number {
+export function roundMoney(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
@@ -695,7 +697,7 @@ function buildCycleSummary(
     status = 'open';
     remainingToPay = Math.max(0, roundMoney(cycleAmount - paidAmount));
   } else if (cycleAmount <= 0.005) {
-    status = 'empty';
+    status = statement?.status === 'paid' ? 'paid' : 'empty';
     remainingToPay = 0;
   } else if (statement) {
     if (statement.status === 'paid' || paidAmount >= cycleAmount - 0.005) {
@@ -1287,3 +1289,130 @@ export function formatCycleDateShort(date: Date): string {
 export function formatCycleDateWithYear(date: Date): string {
   return date.toLocaleDateString('es-MX', { day: 'numeric', month: 'short', year: 'numeric' });
 }
+
+export type DeferFirstInstallmentTiming = 'this_cycle' | 'next_cycle';
+
+export function nextCycleKey(cycleKey: string): string {
+  return shiftMonthKey(cycleKey, 1);
+}
+
+export interface ClosedCycleDeferralPreview {
+  amountToDefer: number;
+  msiMonths: number;
+  firstQuota: number;
+  lastQuota: number;
+  startCycleKey: string;
+  previousCycleAmount: number;
+  nextCycleAmount: number;
+  previousRemainingToPay: number;
+  nextRemainingToPay: number;
+  nextStatus: CardStatementStatus;
+  futureInstallmentsCount: number;
+  futureInstallmentsTotal: number;
+  firstFutureCycleKey: string;
+  statementAction: 'none' | 'upsert';
+  nextStatementMode: CardStatementMode;
+  nextStatementAmount: number;
+  initialPaidMonths: number;
+}
+
+/**
+ * Pure, single-source-of-truth math for deferring a closed cycle balance or expense to MSI
+ * without double-counting debt in `totalAccumulatedDebt` or `availableCredit`.
+ */
+export function computeClosedCycleMsiDeferral(params: {
+  cycleKey: string;
+  currentCycleAmount: number;
+  paidAmount: number;
+  existingStatement: CardStatement | null;
+  amountToDefer: number;
+  msiMonths: number;
+  firstInstallmentTiming: DeferFirstInstallmentTiming;
+  hasExistingTransaction: boolean;
+}): ClosedCycleDeferralPreview {
+  const cleanMonths = Math.min(MSI_MAX_MONTHS, Math.max(MSI_MIN_MONTHS, Math.round(params.msiMonths)));
+  const cleanAmount = roundMoney(Math.max(0, params.amountToDefer));
+  const previousCycleAmount = roundMoney(Math.max(0, params.currentCycleAmount));
+  const paidAmount = roundMoney(Math.max(0, params.paidAmount));
+  const previousRemainingToPay = roundMoney(Math.max(0, previousCycleAmount - paidAmount));
+
+  const firstQuota = getMsiInstallmentAmount(cleanAmount, cleanMonths, 1);
+  const lastQuota = getMsiInstallmentAmount(cleanAmount, cleanMonths, cleanMonths);
+  const followingCycleKey = nextCycleKey(params.cycleKey);
+  const startCycleKey =
+    params.firstInstallmentTiming === 'this_cycle' ? params.cycleKey : followingCycleKey;
+
+  const nextCycleAmount =
+    params.firstInstallmentTiming === 'this_cycle'
+      ? roundMoney(Math.max(0, previousCycleAmount - cleanAmount + firstQuota))
+      : roundMoney(Math.max(0, previousCycleAmount - cleanAmount));
+
+  const nextRemainingToPay = roundMoney(Math.max(0, nextCycleAmount - paidAmount));
+  const isAutoPaid = nextCycleAmount <= 0.005 || nextRemainingToPay <= 0.005;
+  const nextStatus: CardStatementStatus = isAutoPaid ? 'paid' : 'pending';
+  const initialPaidMonths =
+    params.firstInstallmentTiming === 'this_cycle' && isAutoPaid ? 1 : 0;
+
+  let statementAction: 'none' | 'upsert';
+  let nextStatementMode: CardStatementMode;
+  let nextStatementAmount: number;
+
+  if (params.existingStatement) {
+    if (params.existingStatement.mode === 'override') {
+      statementAction = 'upsert';
+      nextStatementMode = 'override';
+      nextStatementAmount = nextCycleAmount;
+    } else if (params.hasExistingTransaction) {
+      // `mode === 'add'`: converting the existing transaction automatically reduces `trackedTotal`
+      // by `cleanAmount - (this_cycle ? firstQuota : 0)`, so keep the add-on delta intact and
+      // only update status (e.g., auto-mark paid if effective cycle dropped to <= paidAmount).
+      statementAction = 'upsert';
+      nextStatementMode = 'add';
+      nextStatementAmount = params.existingStatement.statementAmount;
+    } else {
+      // Free-amount deferral on an `add` statement: switch to `override` with exact `nextCycleAmount`
+      // so the newly created MSI's installment #1 is not added on top of tracked regular expenses.
+      statementAction = 'upsert';
+      nextStatementMode = 'override';
+      nextStatementAmount = nextCycleAmount;
+    }
+  } else if (params.hasExistingTransaction) {
+    // No manual statement: converting the existing transaction lets `cardBilling.ts` recalculate automatically.
+    statementAction = 'none';
+    nextStatementMode = 'override';
+    nextStatementAmount = nextCycleAmount;
+  } else {
+    // Free-amount deferral on a Money-calculated cycle: persist adjusted override statement.
+    statementAction = 'upsert';
+    nextStatementMode = 'override';
+    nextStatementAmount = nextCycleAmount;
+  }
+
+  const futureInstallmentsCount =
+    params.firstInstallmentTiming === 'this_cycle' ? cleanMonths - 1 : cleanMonths;
+  const futureInstallmentsTotal =
+    params.firstInstallmentTiming === 'this_cycle'
+      ? sumMsiInstallmentsRange(cleanAmount, cleanMonths, 2, cleanMonths)
+      : cleanAmount;
+
+  return {
+    amountToDefer: cleanAmount,
+    msiMonths: cleanMonths,
+    firstQuota,
+    lastQuota,
+    startCycleKey,
+    previousCycleAmount,
+    nextCycleAmount,
+    previousRemainingToPay,
+    nextRemainingToPay,
+    nextStatus,
+    futureInstallmentsCount,
+    futureInstallmentsTotal,
+    firstFutureCycleKey: followingCycleKey,
+    statementAction,
+    nextStatementMode,
+    nextStatementAmount,
+    initialPaidMonths,
+  };
+}
+

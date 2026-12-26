@@ -37,6 +37,7 @@ import type {
   CardStatementMode,
   CardStatementSnapshot,
   CardStatementStatus,
+  Category,
   ColorSchemePreference,
   CreditCard,
   CurrencyCode,
@@ -58,7 +59,16 @@ import {
   MSI_MAX_MONTHS,
   MSI_MIN_MONTHS,
 } from '../types/finance';
-import { getBillingCycleDates, getCurrentAndLastClosedCycleKeys } from '../utils/cardBilling';
+import {
+  computeAllCardBanking,
+  computeClosedCycleMsiDeferral,
+  getBillingCycleDates,
+  getCurrentAndLastClosedCycleKeys,
+  monthsBetweenCycleKeys,
+  resolveMsiPlanState,
+  type ClosedCycleDeferralPreview,
+  type DeferFirstInstallmentTiming,
+} from '../utils/cardBilling';
 
 const PRIVACY_STORAGE_KEY = 'money_privacy_mode';
 const SCHEME_STORAGE_KEY = 'money_color_scheme';
@@ -608,6 +618,35 @@ export interface CardUpsertUpdateItem {
   statementStatus?: CardStatementStatus;
 }
 
+export interface DeferClosedCycleToMsiParams {
+  cardId: string;
+  cycleKey: string;
+  amountToDefer: number;
+  description: string;
+  category: Category;
+  msiMonths: number;
+  firstInstallmentTiming: DeferFirstInstallmentTiming;
+  existingTransactionId?: string;
+  currentCycleAmount?: number;
+}
+
+export interface DeferClosedCycleUndoPayload {
+  cardId: string;
+  cycleKey: string;
+  createdTransactionId?: string;
+  previousTransaction?: Transaction;
+  previousStatement: CardStatement | null;
+  didModifyStatement: boolean;
+}
+
+export interface DeferClosedCycleResult {
+  ok: boolean;
+  transaction?: Transaction;
+  statement?: CardStatement | null;
+  preview?: ClosedCycleDeferralPreview;
+  undoPayload?: DeferClosedCycleUndoPayload;
+}
+
 function sanitizeCardStatementSnapshot(raw: unknown): CardStatementSnapshot | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
@@ -1068,6 +1107,9 @@ export function useFinanceStore() {
 
   const latestTransactionsRef = useRef<Transaction[]>(state.transactions);
   latestTransactionsRef.current = state.transactions;
+
+  const latestCardsRef = useRef<CreditCard[]>(state.cards);
+  latestCardsRef.current = state.cards;
 
   const latestBudgetItemsRef = useRef<BudgetItem[]>(state.budgetItems);
   latestBudgetItemsRef.current = state.budgetItems;
@@ -2328,6 +2370,39 @@ export function useFinanceStore() {
     [commitLocalCardStatements, syncStatementToCloud, applyCyclePaidMsiAdvancement]
   );
 
+  const resolveCycleMsiTargets = useCallback(
+    (cardId: string, cycleKey: string): CycleMsiAdvanceTarget[] => {
+      const card = latestCardsRef.current.find((c) => c.id === cardId);
+      if (!card) return [];
+      const { lastClosedCycleKey } = getCurrentAndLastClosedCycleKeys(card);
+      const cardStatements = latestCardStatementsRef.current.filter((s) => s.cardId === cardId);
+      const statementMap = new Map(cardStatements.map((s) => [s.cycleKey, s]));
+      const targets: CycleMsiAdvanceTarget[] = [];
+
+      for (const tx of latestTransactionsRef.current) {
+        if (tx.type !== 'expense' || tx.paymentMethodId !== cardId || !tx.isMsi) continue;
+        const resolved = resolveMsiPlanState(tx, card, lastClosedCycleKey, statementMap);
+        if (!resolved || resolved.isSettled) continue;
+        const diff = monthsBetweenCycleKeys(resolved.startCycleKey, cycleKey);
+        const installmentNumber = diff + 1;
+        if (
+          installmentNumber >= 1 &&
+          installmentNumber <= resolved.totalMonths &&
+          installmentNumber > resolved.paidCount
+        ) {
+          targets.push({
+            txId: tx.id,
+            currentPaidCount: resolved.paidCount,
+            installmentNumber,
+            startCycleKey: resolved.startCycleKey,
+          });
+        }
+      }
+      return targets;
+    },
+    []
+  );
+
   const recordCardStatementPayment = useCallback(
     (params: {
       cardId: string;
@@ -2354,8 +2429,11 @@ export function useFinanceStore() {
         : Math.round((prevPaid + cleanPayment) * 100) / 100;
       const isPaid = params.markFullyPaid || nextPaid >= cleanEffective - 0.005;
 
+      const resolvedMsiTargets =
+        params.msiPlansInCycle ?? resolveCycleMsiTargets(params.cardId, params.cycleKey);
+
       const { mergedSnapshot, advancedMsiCount, settledMsiCount } = isPaid
-        ? applyCyclePaidMsiAdvancement(existing?.snapshot, params.snapshot, params.msiPlansInCycle)
+        ? applyCyclePaidMsiAdvancement(existing?.snapshot, params.snapshot, resolvedMsiTargets)
         : {
             mergedSnapshot: existing?.snapshot,
             advancedMsiCount: 0,
@@ -2391,7 +2469,7 @@ export function useFinanceStore() {
       syncStatementToCloud(record);
       return { statement: record, advancedMsiCount, settledMsiCount };
     },
-    [commitLocalCardStatements, syncStatementToCloud, applyCyclePaidMsiAdvancement]
+    [commitLocalCardStatements, syncStatementToCloud, applyCyclePaidMsiAdvancement, resolveCycleMsiTargets]
   );
 
   const markCardStatementStatus = useCallback(
@@ -2413,8 +2491,11 @@ export function useFinanceStore() {
       const cleanEffective = Math.max(0, Math.round(params.effectiveCycleAmount * 100) / 100);
       const isPaid = params.status === 'paid';
 
+      const resolvedMsiTargets =
+        params.msiPlansInCycle ?? resolveCycleMsiTargets(params.cardId, params.cycleKey);
+
       const { mergedSnapshot, advancedMsiCount, settledMsiCount } = isPaid
-        ? applyCyclePaidMsiAdvancement(existing?.snapshot, params.snapshot, params.msiPlansInCycle)
+        ? applyCyclePaidMsiAdvancement(existing?.snapshot, params.snapshot, resolvedMsiTargets)
         : {
             mergedSnapshot: existing?.snapshot,
             advancedMsiCount: 0,
@@ -2448,7 +2529,288 @@ export function useFinanceStore() {
       syncStatementToCloud(record);
       return { statement: record, advancedMsiCount, settledMsiCount };
     },
-    [commitLocalCardStatements, syncStatementToCloud, applyCyclePaidMsiAdvancement]
+    [commitLocalCardStatements, syncStatementToCloud, applyCyclePaidMsiAdvancement, resolveCycleMsiTargets]
+  );
+
+  const deferClosedCycleToMsi = useCallback(
+    async (params: DeferClosedCycleToMsiParams): Promise<DeferClosedCycleResult> => {
+      const card = latestCardsRef.current.find((c) => c.id === params.cardId);
+      if (!card || !CYCLE_KEY_REGEX.test(params.cycleKey)) {
+        return { ok: false };
+      }
+
+      const cleanAmount = Math.min(
+        100000000,
+        Math.round(Math.max(0, params.amountToDefer) * 100) / 100
+      );
+      const cleanMonths = Math.min(
+        MSI_MAX_MONTHS,
+        Math.max(MSI_MIN_MONTHS, Math.round(params.msiMonths))
+      );
+      if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
+        return { ok: false };
+      }
+
+      const existingTx = params.existingTransactionId
+        ? latestTransactionsRef.current.find(
+            (t) =>
+              t.id === params.existingTransactionId &&
+              t.type === 'expense' &&
+              t.paymentMethodId === params.cardId
+          )
+        : undefined;
+      if (params.existingTransactionId && !existingTx) {
+        return { ok: false };
+      }
+
+      const existingStatement =
+        latestCardStatementsRef.current.find(
+          (s) => s.cardId === params.cardId && s.cycleKey === params.cycleKey
+        ) ?? null;
+
+      const [cardBanking] = computeAllCardBanking(
+        [card],
+        latestTransactionsRef.current,
+        latestCardStatementsRef.current,
+        latestSubscriptionsRef.current,
+        latestBudgetItemsRef.current
+      );
+      const cycleSummary = cardBanking?.history.find((h) => h.cycleKey === params.cycleKey) ?? null;
+      const dates = cycleSummary?.dates ?? getBillingCycleDates(card, params.cycleKey);
+      const currentCycleAmount =
+        params.currentCycleAmount !== undefined
+          ? params.currentCycleAmount
+          : (cycleSummary?.cycleAmount ?? existingStatement?.statementAmount ?? 0);
+      const paidAmount = existingStatement?.paidAmount ?? cycleSummary?.paidAmount ?? 0;
+
+      const preview = computeClosedCycleMsiDeferral({
+        cycleKey: params.cycleKey,
+        currentCycleAmount,
+        paidAmount,
+        existingStatement,
+        amountToDefer: cleanAmount,
+        msiMonths: cleanMonths,
+        firstInstallmentTiming: params.firstInstallmentTiming,
+        hasExistingTransaction: Boolean(existingTx),
+      });
+
+      const now = new Date();
+      const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const currentUser = auth.currentUser;
+      const cleanDesc =
+        cleanSingleLine(params.description, 100) ||
+        existingTx?.description ||
+        'Compra diferida a MSI';
+      const cleanCat = (cleanSingleLine(params.category, 40) ||
+        existingTx?.category ||
+        'Otros') as Category;
+
+      const txId =
+        existingTx?.id ??
+        (currentUser
+          ? doc(collection(db, 'transactions')).id
+          : `tx-msi-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
+
+      const targetTx: Transaction = {
+        ...(existingTx ?? {
+          id: txId,
+          type: 'expense' as const,
+          date: dates.cutoffISO,
+          paymentMethodId: params.cardId,
+        }),
+        id: txId,
+        type: 'expense',
+        amount: preview.amountToDefer,
+        description: cleanDesc,
+        category: cleanCat,
+        date: existingTx?.date ?? dates.cutoffISO,
+        paymentMethodId: params.cardId,
+        isMsi: true,
+        msiMonths: preview.msiMonths,
+        msiPaidMonths: preview.initialPaidMonths,
+        msiStartCycleKey: preview.startCycleKey,
+        msiSettled: preview.initialPaidMonths >= preview.msiMonths,
+      };
+
+      const nextTransactions = existingTx
+        ? latestTransactionsRef.current.map((t) => (t.id === existingTx.id ? targetTx : t))
+        : [targetTx, ...latestTransactionsRef.current];
+
+      let nextStatement: CardStatement | null = existingStatement;
+      let nextStatements = latestCardStatementsRef.current;
+      const didModifyStatement = preview.statementAction === 'upsert';
+
+      if (didModifyStatement) {
+        const stmtId = currentUser
+          ? cardStatementDocId(currentUser.uid, params.cardId, params.cycleKey)
+          : (existingStatement?.id ?? `stmt-${params.cardId}-${params.cycleKey}`);
+
+        const existingAdvanced = existingStatement?.snapshot?.msiIdsAdvanced ?? [];
+        const nextAdvanced =
+          preview.initialPaidMonths > 0
+            ? Array.from(new Set([...existingAdvanced, txId]))
+            : existingAdvanced;
+
+        const nextSnapshot: CardStatementSnapshot | undefined =
+          existingStatement?.snapshot || nextAdvanced.length > 0
+            ? {
+                trackedExpenses:
+                  existingStatement?.snapshot?.trackedExpenses ??
+                  cycleSummary?.trackedPureExpenses ??
+                  0,
+                trackedServices:
+                  existingStatement?.snapshot?.trackedServices ??
+                  cycleSummary?.linkedServicesTotal ??
+                  0,
+                trackedMsi:
+                  existingStatement?.snapshot?.trackedMsi ?? cycleSummary?.trackedMsiDue ?? 0,
+                ...(nextAdvanced.length > 0 ? { msiIdsAdvanced: nextAdvanced } : {}),
+              }
+            : undefined;
+
+        const fallbackNote = cleanSingleLine(`Diferido a ${preview.msiMonths} MSI`, 140);
+        const note = existingStatement?.note || fallbackNote || undefined;
+
+        nextStatement = {
+          id: stmtId,
+          cardId: params.cardId,
+          cycleKey: params.cycleKey,
+          cutoffDate: existingStatement?.cutoffDate ?? dates.cutoffISO,
+          dueDate: existingStatement?.dueDate ?? dates.dueISO,
+          statementAmount: preview.nextStatementAmount,
+          mode: preview.nextStatementMode,
+          paidAmount: existingStatement?.paidAmount ?? 0,
+          status: preview.nextStatus,
+          ...(preview.nextStatus === 'paid'
+            ? { paidAt: existingStatement?.paidAt ?? todayISO }
+            : {}),
+          ...(note ? { note } : {}),
+          ...(nextSnapshot ? { snapshot: nextSnapshot } : {}),
+        };
+
+        const others = latestCardStatementsRef.current.filter(
+          (s) => !(s.cardId === params.cardId && s.cycleKey === params.cycleKey)
+        );
+        nextStatements = sanitizeCardStatements([nextStatement, ...others]);
+        latestCardStatementsRef.current = nextStatements;
+        saveLocalCardStatements(nextStatements);
+      }
+
+      // Commit both transactions and cardStatements in one React state update to avoid any debt flicker
+      latestTransactionsRef.current = nextTransactions;
+      setState((prev) => ({
+        ...prev,
+        transactions: nextTransactions,
+        ...(didModifyStatement ? { cardStatements: nextStatements } : {}),
+      }));
+
+      if (currentUser) {
+        try {
+          const batch = writeBatch(db);
+          const { id: _ignoredTxId, ...txPayload } = targetTx;
+          batch.set(
+            doc(db, 'transactions', targetTx.id),
+            serializeTransactionForFirestore(currentUser.uid, txPayload)
+          );
+          if (didModifyStatement && nextStatement) {
+            const docId = cardStatementDocId(currentUser.uid, params.cardId, params.cycleKey);
+            batch.set(
+              doc(db, 'cardStatements', docId),
+              serializeCardStatementForFirestore(currentUser.uid, { ...nextStatement, id: docId })
+            );
+          }
+          await batch.commit();
+        } catch (err) {
+          console.warn('No se pudo sincronizar el diferimiento a MSI en la nube', err);
+        }
+      }
+
+      return {
+        ok: true,
+        transaction: targetTx,
+        statement: nextStatement,
+        preview,
+        undoPayload: {
+          cardId: params.cardId,
+          cycleKey: params.cycleKey,
+          ...(existingTx ? { previousTransaction: existingTx } : { createdTransactionId: txId }),
+          previousStatement: existingStatement,
+          didModifyStatement,
+        },
+      };
+    },
+    []
+  );
+
+  const undoDeferClosedCycleToMsi = useCallback(
+    async (payload: DeferClosedCycleUndoPayload): Promise<boolean> => {
+      let nextTransactions = latestTransactionsRef.current;
+      if (payload.createdTransactionId) {
+        nextTransactions = nextTransactions.filter((t) => t.id !== payload.createdTransactionId);
+      } else if (payload.previousTransaction) {
+        const restored = payload.previousTransaction;
+        nextTransactions = nextTransactions.some((t) => t.id === restored.id)
+          ? nextTransactions.map((t) => (t.id === restored.id ? restored : t))
+          : [restored, ...nextTransactions];
+      }
+
+      let nextStatements = latestCardStatementsRef.current;
+      if (payload.didModifyStatement) {
+        const others = latestCardStatementsRef.current.filter(
+          (s) => !(s.cardId === payload.cardId && s.cycleKey === payload.cycleKey)
+        );
+        nextStatements = payload.previousStatement
+          ? sanitizeCardStatements([payload.previousStatement, ...others])
+          : sanitizeCardStatements(others);
+        latestCardStatementsRef.current = nextStatements;
+        saveLocalCardStatements(nextStatements);
+      }
+
+      latestTransactionsRef.current = nextTransactions;
+      setState((prev) => ({
+        ...prev,
+        transactions: nextTransactions,
+        ...(payload.didModifyStatement ? { cardStatements: nextStatements } : {}),
+      }));
+
+      const currentUser = auth.currentUser;
+      if (currentUser) {
+        try {
+          const batch = writeBatch(db);
+          if (payload.createdTransactionId) {
+            batch.delete(doc(db, 'transactions', payload.createdTransactionId));
+          } else if (payload.previousTransaction) {
+            const { id: _ignored, ...rest } = payload.previousTransaction;
+            batch.set(
+              doc(db, 'transactions', payload.previousTransaction.id),
+              serializeTransactionForFirestore(currentUser.uid, rest)
+            );
+          }
+
+          if (payload.didModifyStatement) {
+            const docId = cardStatementDocId(currentUser.uid, payload.cardId, payload.cycleKey);
+            if (payload.previousStatement) {
+              batch.set(
+                doc(db, 'cardStatements', docId),
+                serializeCardStatementForFirestore(currentUser.uid, {
+                  ...payload.previousStatement,
+                  id: docId,
+                })
+              );
+            } else {
+              batch.delete(doc(db, 'cardStatements', docId));
+            }
+          }
+          await batch.commit();
+        } catch (err) {
+          console.warn('No se pudo deshacer el diferimiento a MSI en la nube', err);
+          return false;
+        }
+      }
+
+      return true;
+    },
+    []
   );
 
   const deleteCardStatement = useCallback(
@@ -2802,6 +3164,8 @@ export function useFinanceStore() {
     recordCardStatementPayment,
     markCardStatementStatus,
     deleteCardStatement,
+    deferClosedCycleToMsi,
+    undoDeferClosedCycleToMsi,
     importState,
     loadSeedData,
     resetAllData,

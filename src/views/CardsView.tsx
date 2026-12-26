@@ -101,6 +101,11 @@ interface CardsViewProps {
   onEditTransaction: (tx: Transaction) => void;
   onOpenNewMsi: (cardId: string) => void;
   onDeferToMsi: (tx: Transaction) => void;
+  onDeferClosedCycle: (
+    cardBanking: CardBankingSummary,
+    cycle: CardBillingCycleSummary,
+    existingTransaction?: Transaction
+  ) => void;
   onAdvanceMsi: (plan: ActiveCardMsiPlan) => void;
   onLiquidateMsi: (tx: Transaction) => void;
   onEditSubscription: (subscriptionId: string) => void;
@@ -146,6 +151,7 @@ export function CardsView({
   onEditTransaction,
   onOpenNewMsi,
   onDeferToMsi,
+  onDeferClosedCycle,
   onAdvanceMsi,
   onLiquidateMsi,
   onEditSubscription,
@@ -571,16 +577,26 @@ export function CardsView({
                   </div>
 
                   {/* Primary Direct Action Button */}
-                  <div className="pt-0.5">
+                  <div className="pt-0.5 space-y-2">
                     {hasPendingClosed ? (
-                      <button
-                        type="button"
-                        onClick={() => openPaymentForCycle(lastClosedCycle)}
-                        className="btn-primary w-full text-[14px]"
-                      >
-                        <CheckCircle2 size={16} />
-                        Marcar corte como pagado
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openPaymentForCycle(lastClosedCycle)}
+                          className="btn-primary w-full text-[14px]"
+                        >
+                          <CheckCircle2 size={16} />
+                          Marcar corte como pagado
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeferClosedCycle(selectedBanking, lastClosedCycle)}
+                          className="btn-secondary w-full text-[13px]"
+                        >
+                          <Layers size={14} style={{ color: 'var(--accent)' }} />
+                          Diferir a MSI
+                        </button>
+                      </>
                     ) : (
                       <button
                         type="button"
@@ -950,7 +966,9 @@ export function CardsView({
                                     <span className="text-[10.5px]" style={{ color: 'var(--text-tertiary)' }}>
                                       {plan.isCurrentCyclePaid
                                         ? `Próx. ${formatMonthLabel(plan.nextChargeCycleKey).split(' ')[0]}`
-                                        : 'En este corte'}
+                                        : plan.nextChargeCycleKey < openCycle.cycleKey
+                                          ? 'Corte por pagar'
+                                          : 'En este corte'}
                                     </span>
                                   </div>
                                 </div>
@@ -1399,6 +1417,19 @@ export function CardsView({
               icon: <CheckCircle2 size={18} />,
               onSelect: () => openPaymentForCycle(selectedBanking.lastClosedCycle),
             },
+            ...(selectedBanking.lastClosedCycle.status === 'pending' &&
+            selectedBanking.lastClosedCycle.remainingToPay > 0
+              ? [
+                  {
+                    id: 'defer-closed-msi',
+                    label: 'Diferir a MSI',
+                    subtitle: 'Pasa el saldo o una compra del corte a mensualidades',
+                    icon: <Layers size={18} />,
+                    onSelect: () =>
+                      onDeferClosedCycle(selectedBanking, selectedBanking.lastClosedCycle),
+                  },
+                ]
+              : []),
             {
               id: 'import-sheet',
               label: 'Importar / actualizar tarjetas (.xlsx / Sheets)',
@@ -1490,6 +1521,20 @@ export function CardsView({
           })
         }
         onEditTransaction={onEditTransaction}
+        onDeferCycleToMsi={(cycle) => {
+          if (selectedBanking) onDeferClosedCycle(selectedBanking, cycle);
+        }}
+        onDeferTransactionToMsi={(cycle, tx) => {
+          if (
+            selectedBanking &&
+            !cycle.isOpen &&
+            (cycle.status === 'pending' || Boolean(cycle.statement))
+          ) {
+            onDeferClosedCycle(selectedBanking, cycle, tx);
+          } else {
+            onDeferToMsi(tx);
+          }
+        }}
         onSelectLinkedService={handleSelectLinkedService}
       />
 

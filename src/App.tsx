@@ -13,6 +13,7 @@ import {
   Target,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { CardDeferMsiModal } from './components/CardDeferMsiModal';
 import { NotificationCenterModal } from './components/NotificationCenterModal';
 import { QuickEntryModal, type QuickEntryPreset } from './components/QuickEntryModal';
 import { RemindersModal } from './components/RemindersModal';
@@ -32,7 +33,7 @@ import {
 } from './lib/catalogSync';
 import { getUsdToMxnRate, loadCachedUsdToMxnRate } from './lib/exchangeRate';
 import { getStandaloneBrowserUrl } from './lib/firebase';
-import { useFinanceStore } from './store/useFinanceStore';
+import { useFinanceStore, type DeferClosedCycleToMsiParams } from './store/useFinanceStore';
 import type {
   CreditCard,
   StreamingCatalog,
@@ -44,7 +45,10 @@ import {
   computeAllCardBanking,
   computeMonthlyAvailableIncome,
   formatCycleDateShort,
+  getCycleKeyForDate,
   getRecentSubscriptionCharges,
+  type CardBankingSummary,
+  type CardBillingCycleSummary,
 } from './utils/cardBilling';
 import {
   getExpiringTrials,
@@ -52,7 +56,7 @@ import {
   getSubscriptionGrossMonthlyMxn,
   getSubscriptionSchedule,
 } from './utils/creditRadar';
-import { formatMXN, toISODate } from './utils/format';
+import { formatMXN, parseISODate, toISODate } from './utils/format';
 import {
   downloadIcsFile,
   generateAllRemindersIcs,
@@ -118,6 +122,8 @@ export default function App() {
     recordCardStatementPayment,
     markCardStatementStatus,
     deleteCardStatement,
+    deferClosedCycleToMsi,
+    undoDeferClosedCycleToMsi,
     importState,
     loadSeedData,
     resetAllData,
@@ -131,6 +137,11 @@ export default function App() {
   const [quickEntryOpen, setQuickEntryOpen] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [quickEntryPreset, setQuickEntryPreset] = useState<QuickEntryPreset | null>(null);
+  const [deferTarget, setDeferTarget] = useState<{
+    cardId: string;
+    cycleKey: string;
+    existingTransaction?: Transaction | null;
+  } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [remindersOpen, setRemindersOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -187,7 +198,7 @@ export default function App() {
 
   useEffect(() => {
     if (!undoToast) return;
-    const id = window.setTimeout(() => setUndoToast(null), 4000);
+    const id = window.setTimeout(() => setUndoToast(null), 6000);
     return () => window.clearTimeout(id);
   }, [undoToast]);
 
@@ -470,7 +481,78 @@ export default function App() {
     setQuickEntryOpen(true);
   };
 
+  const activeDeferBanking = useMemo(
+    () => (deferTarget ? allCardBanking.find((b) => b.card.id === deferTarget.cardId) ?? null : null),
+    [deferTarget, allCardBanking]
+  );
+
+  const activeDeferCycle = useMemo(
+    () =>
+      activeDeferBanking && deferTarget
+        ? activeDeferBanking.history.find((h) => h.cycleKey === deferTarget.cycleKey) ?? null
+        : null,
+    [activeDeferBanking, deferTarget]
+  );
+
+  const openDeferClosedCycle = useCallback(
+    (
+      cardBanking: CardBankingSummary,
+      cycle: CardBillingCycleSummary,
+      existingTransaction?: Transaction
+    ) => {
+      setDeferTarget({
+        cardId: cardBanking.card.id,
+        cycleKey: cycle.cycleKey,
+        existingTransaction: existingTransaction ?? null,
+      });
+    },
+    []
+  );
+
+  const handleConfirmDeferClosedCycle = useCallback(
+    async (params: DeferClosedCycleToMsiParams) => {
+      const res = await deferClosedCycleToMsi(params);
+      if (!res.ok || !res.preview) {
+        showToast('No se pudo diferir el corte a MSI');
+        return;
+      }
+      const nextRem = res.preview.nextRemainingToPay;
+      const summaryMsg =
+        nextRem <= 0.005
+          ? `Diferido a ${res.preview.msiMonths} MSI · Corte queda en $0.00`
+          : `Diferido a ${res.preview.msiMonths} MSI · Corte baja a ${formatMXN(nextRem)}`;
+      if (res.undoPayload) {
+        const undoPayload = res.undoPayload;
+        setToast(null);
+        setUndoToast({
+          message: summaryMsg,
+          onUndo: () => {
+            void undoDeferClosedCycleToMsi(undoPayload).then((ok) => {
+              if (ok) showToast('Diferimiento deshecho · Corte restaurado');
+            });
+          },
+        });
+      } else {
+        showToast(summaryMsg);
+      }
+    },
+    [deferClosedCycleToMsi, undoDeferClosedCycleToMsi, showToast]
+  );
+
   const openDeferTransactionToMsi = (tx: Transaction) => {
+    if (tx.type === 'expense' && tx.paymentMethodId !== 'debit' && !tx.isMsi) {
+      const cardBanking = allCardBanking.find((b) => b.card.id === tx.paymentMethodId);
+      if (cardBanking) {
+        const txCycleKey = getCycleKeyForDate(parseISODate(tx.date), cardBanking.card.cutoffDay);
+        if (txCycleKey < cardBanking.openCycle.cycleKey) {
+          const closedCycle = cardBanking.history.find((c) => c.cycleKey === txCycleKey);
+          if (closedCycle && (closedCycle.status === 'pending' || Boolean(closedCycle.statement))) {
+            openDeferClosedCycle(cardBanking, closedCycle, tx);
+            return;
+          }
+        }
+      }
+    }
     setEditingTx(tx);
     setQuickEntryPreset({ paymentMethodId: tx.paymentMethodId, isMsi: true, deferMode: true });
     setQuickEntryOpen(true);
@@ -790,6 +872,7 @@ export default function App() {
             onEditTransaction={openEditTransaction}
             onOpenNewMsi={openNewMsiForCard}
             onDeferToMsi={openDeferTransactionToMsi}
+            onDeferClosedCycle={openDeferClosedCycle}
             onAdvanceMsi={async (plan) => {
               const res = await advanceMsiInstallment(
                 plan.transaction.id,
@@ -942,7 +1025,7 @@ export default function App() {
             color: 'var(--bg-canvas)',
           }}
         >
-          <span className="text-[12.5px] font-semibold leading-snug min-w-0 truncate">
+          <span className="text-[12.5px] font-semibold leading-snug min-w-0 line-clamp-2">
             {undoToast.message}
           </span>
           <button
@@ -1001,6 +1084,48 @@ export default function App() {
         editingTransaction={editingTx}
         preset={quickEntryPreset}
         onSave={async (data, existingId) => {
+          // If converting a previously non-MSI expense from a closed cycle with a statement (or pending) to MSI,
+          // adjust the closed cycle statement atomically so Pago para no generar intereses updates instantly.
+          if (
+            existingId &&
+            editingTx &&
+            !editingTx.isMsi &&
+            data.type === 'expense' &&
+            data.paymentMethodId !== 'debit' &&
+            data.isMsi &&
+            data.msiMonths &&
+            (data.msiPaidMonths ?? 0) === 0
+          ) {
+            const cardBanking = allCardBanking.find((b) => b.card.id === data.paymentMethodId);
+            if (cardBanking) {
+              const txCycleKey = getCycleKeyForDate(
+                parseISODate(editingTx.date),
+                cardBanking.card.cutoffDay
+              );
+              if (txCycleKey < cardBanking.openCycle.cycleKey) {
+                const closedCycle = cardBanking.history.find((c) => c.cycleKey === txCycleKey);
+                if (closedCycle && (closedCycle.status === 'pending' || Boolean(closedCycle.statement))) {
+                  const firstInstallmentTiming =
+                    data.msiStartCycleKey && data.msiStartCycleKey > txCycleKey
+                      ? 'next_cycle'
+                      : 'this_cycle';
+                  await handleConfirmDeferClosedCycle({
+                    cardId: cardBanking.card.id,
+                    cycleKey: txCycleKey,
+                    amountToDefer: data.amount,
+                    description: data.description,
+                    category: data.category,
+                    msiMonths: data.msiMonths,
+                    firstInstallmentTiming,
+                    existingTransactionId: existingId,
+                    currentCycleAmount: closedCycle.cycleAmount,
+                  });
+                  return;
+                }
+              }
+            }
+          }
+
           if (existingId && quickEntryPreset?.deferMode && data.isMsi && data.msiMonths) {
             const ok = user
               ? await updateTransaction({ ...data, id: existingId })
@@ -1031,6 +1156,18 @@ export default function App() {
         onDelete={async (id) => {
           const ok = await deleteTransaction(id);
           if (ok) showToast('Movimiento eliminado');
+        }}
+      />
+
+      <CardDeferMsiModal
+        open={Boolean(activeDeferBanking && activeDeferCycle)}
+        onClose={() => setDeferTarget(null)}
+        cardBanking={activeDeferBanking}
+        cycle={activeDeferCycle}
+        existingTransaction={deferTarget?.existingTransaction ?? null}
+        privacyMode={privacyMode}
+        onConfirm={(params) => {
+          void handleConfirmDeferClosedCycle(params);
         }}
       />
 
