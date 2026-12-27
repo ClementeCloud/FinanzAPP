@@ -100,6 +100,7 @@ export default function App() {
     setAppIcon,
     togglePrivacyMode,
     addTransaction,
+    addPreviewTransaction,
     addTransactionsBulk,
     updateTransaction,
     deleteTransaction,
@@ -841,16 +842,34 @@ export default function App() {
               saveCardStatement(payload);
               showToast('Estado de cuenta guardado');
             }}
-            onRecordCardPayment={(params) => {
+            onRecordCardPayment={async (params) => {
               const res = recordCardStatementPayment(params);
+              if (res.amountPaidNow > 0) {
+                const cardName =
+                  state.cards.find((c) => c.id === params.cardId)?.name ?? 'Tarjeta';
+                const cutoffLabel = formatCycleDateShort(parseISODate(params.cutoffDate));
+                const paymentTx: Omit<Transaction, 'id'> = {
+                  type: 'expense',
+                  amount: res.amountPaidNow,
+                  description: `Pago ${cardName} · Corte ${cutoffLabel}`.slice(0, 100),
+                  category: 'Pago de tarjeta',
+                  date: toISODate(new Date()),
+                  paymentMethodId: 'debit',
+                };
+                if (user) {
+                  await addTransaction(paymentTx);
+                } else {
+                  addPreviewTransaction(paymentTx);
+                }
+              }
               if (res.statement.status === 'paid') {
                 const msiMsg =
                   res.advancedMsiCount > 0
                     ? ` · ${res.advancedMsiCount} MSI ${res.advancedMsiCount === 1 ? 'avanzado' : 'avanzados'}${res.settledMsiCount > 0 ? ` (${res.settledMsiCount} liquidado${res.settledMsiCount > 1 ? 's' : ''})` : ''}`
                     : '';
-                showToast(`Corte marcado como pagado${msiMsg}`);
+                showToast(`Corte pagado y registrado en Movimientos${msiMsg}`);
               } else {
-                showToast('Pago parcial registrado');
+                showToast('Pago parcial registrado en Movimientos');
               }
             }}
             onMarkCycleStatus={(params) => {

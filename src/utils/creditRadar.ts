@@ -369,3 +369,60 @@ export function computeMonthlySummary(
     expensesByCategory,
   };
 }
+
+function roundMoney(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+export interface MonthlyCashFlow {
+  monthKey: string;
+  totalIncome: number;
+  cashPaidOut: number;
+  creditChargedThisMonth: number;
+  realAccountBalance: number;
+}
+
+export function summarizeTransactionsCashFlow(
+  transactions: Transaction[]
+): Omit<MonthlyCashFlow, 'monthKey'> {
+  let totalIncome = 0;
+  let cashPaidOut = 0;
+  let creditChargedThisMonth = 0;
+
+  for (const tx of transactions) {
+    if (tx.type === 'income') {
+      totalIncome += tx.amount;
+    } else if (tx.paymentMethodId === 'debit') {
+      cashPaidOut += tx.amount;
+    } else {
+      creditChargedThisMonth += tx.amount;
+    }
+  }
+
+  const cleanIncome = roundMoney(totalIncome);
+  const cleanPaidOut = roundMoney(cashPaidOut);
+  const cleanCreditCharged = roundMoney(creditChargedThisMonth);
+
+  return {
+    totalIncome: cleanIncome,
+    cashPaidOut: cleanPaidOut,
+    creditChargedThisMonth: cleanCreditCharged,
+    realAccountBalance: roundMoney(cleanIncome - cleanPaidOut),
+  };
+}
+
+/**
+ * Pure real cash-flow helper: only debit/cash expenses and credit-card payments (`paymentMethodId === 'debit'`)
+ * reduce the user's real money in account; credit-card purchases are tracked informatively until paid.
+ */
+export function computeMonthlyCashFlow(
+  transactions: Transaction[],
+  monthKey: string
+): MonthlyCashFlow {
+  const monthTransactions = transactions.filter((tx) => getMonthKey(tx.date) === monthKey);
+  return {
+    monthKey,
+    ...summarizeTransactionsCashFlow(monthTransactions),
+  };
+}
+

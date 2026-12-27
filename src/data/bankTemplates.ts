@@ -771,3 +771,165 @@ export function resolveCardTemplate(templateId?: string, bankName?: string): Ban
   }
   return BANK_CARD_TEMPLATES[BANK_CARD_TEMPLATES.length - 1];
 }
+
+function normalizeSearchToken(val: string): string {
+  return val
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+const KNOWN_EXTERNAL_BANKS: {
+  match: RegExp;
+  bank: string;
+  color: CardColorKey;
+  network: CardNetwork;
+  finish: CardFinish;
+}[] = [
+  { match: /\bopen\s*bank\b/, bank: 'OpenBank', color: 'obsidian', network: 'mastercard', finish: 'matte' },
+  { match: /\bscotiabank|\bscotia\b/, bank: 'Scotiabank', color: 'ruby', network: 'visa', finish: 'matte' },
+  { match: /\binbursa\b/, bank: 'Inbursa', color: 'obsidian', network: 'visa', finish: 'metallic' },
+  { match: /\bbanregio\b/, bank: 'Banregio', color: 'ruby', network: 'visa', finish: 'matte' },
+  { match: /\brappi\b/, bank: 'RappiCard', color: 'obsidian', network: 'visa', finish: 'matte' },
+  { match: /\bvexi\b/, bank: 'Vexi', color: 'obsidian', network: 'amex', finish: 'matte' },
+  { match: /\buala\b/, bank: 'Ualá', color: 'ocean', network: 'mastercard', finish: 'matte' },
+  { match: /\binvex\b/, bank: 'INVEX', color: 'ruby', network: 'mastercard', finish: 'metallic' },
+  { match: /\bafirme\b/, bank: 'Afirme', color: 'emerald', network: 'visa', finish: 'matte' },
+  { match: /\bazteca\b/, bank: 'Banco Azteca', color: 'emerald', network: 'visa', finish: 'matte' },
+  { match: /\bcoppel|\bbancoppel\b/, bank: 'BanCoppel', color: 'ocean', network: 'visa', finish: 'matte' },
+  { match: /\bbajio|\bbanbajio\b/, bank: 'BanBajío', color: 'ocean', network: 'visa', finish: 'matte' },
+  { match: /\bmifel\b/, bank: 'Banca Mifel', color: 'ocean', network: 'visa', finish: 'metallic' },
+];
+
+export interface InferredCardAppearance {
+  bankTemplateId: string;
+  bank: string;
+  color: CardColorKey;
+  network: CardNetwork;
+  finish: CardFinish;
+  swatch: string;
+}
+
+/**
+ * Infers bank, official template, color, network, and finish from a typed card name
+ * so creating a new card requires zero manual appearance configuration.
+ */
+export function inferCardAppearanceFromName(rawName: string): InferredCardAppearance {
+  const trimmed = rawName.trim();
+  const norm = normalizeSearchToken(trimmed);
+  if (!norm) {
+    return {
+      bankTemplateId: 'custom',
+      bank: '',
+      color: 'obsidian',
+      network: 'visa',
+      finish: 'matte',
+      swatch: '#24262B',
+    };
+  }
+
+  // 1. Score official Mexican bank templates (excluding 'custom')
+  let bestTpl: BankCardTemplate | null = null;
+  let bestScore = 0;
+
+  for (const tpl of BANK_CARD_TEMPLATES) {
+    if (tpl.id === 'custom') continue;
+    const normCard = normalizeSearchToken(tpl.cardName);
+    const normBank = normalizeSearchToken(tpl.bank);
+    const normWord = normalizeSearchToken(tpl.wordmark);
+    const normTier = tpl.tierLabel ? normalizeSearchToken(tpl.tierLabel) : '';
+
+    let score = 0;
+    if (norm === normCard) {
+      score = 100;
+    } else if (normCard.length >= 3 && norm.includes(normCard)) {
+      score = 80 + normCard.length;
+    } else {
+      const bankHit =
+        (normBank.length >= 2 && new RegExp(`\\b${normBank}\\b`).test(norm)) ||
+        (normWord.length >= 2 && new RegExp(`\\b${normWord}\\b`).test(norm)) ||
+        (tpl.bankGroup === 'Banamex' && /\bcitibanamex\b/.test(norm)) ||
+        (tpl.bankGroup === 'Amex' && /\b(amex|american express)\b/.test(norm)) ||
+        (tpl.bankGroup === 'Nu' && /\b(nu|nubank)\b/.test(norm));
+
+      if (bankHit) {
+        score = 40;
+        const tierTokens = normTier.split(' ').filter((w) => w.length >= 3);
+        for (const tok of tierTokens) {
+          if (norm.includes(tok)) score += 15;
+        }
+        const cardTokens = normCard.split(' ').filter((w) => w.length >= 3 && w !== normBank);
+        for (const tok of cardTokens) {
+          if (norm.includes(tok)) score += 18;
+        }
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestTpl = tpl;
+    }
+  }
+
+  if (bestTpl && bestScore >= 40) {
+    return {
+      bankTemplateId: bestTpl.id,
+      bank: bestTpl.bank,
+      color: bestTpl.fallbackColor,
+      network: bestTpl.defaultNetwork,
+      finish: bestTpl.defaultFinish,
+      swatch: bestTpl.swatch,
+    };
+  }
+
+  // 2. Check common Mexican banks/fintechs without dedicated visual templates (e.g. OpenBank)
+  for (const ext of KNOWN_EXTERNAL_BANKS) {
+    if (ext.match.test(norm)) {
+      return {
+        bankTemplateId: 'custom',
+        bank: ext.bank,
+        color: ext.color,
+        network: ext.network,
+        finish: ext.finish,
+        swatch: '#24262B',
+      };
+    }
+  }
+
+  // 3. Generic keyword inference (tier/color/network) + fallback bank = first word or full name
+  let color: CardColorKey = 'obsidian';
+  let finish: CardFinish = 'matte';
+  if (/\b(oro|gold|dorada)\b/.test(norm)) {
+    color = 'gold';
+    finish = 'metallic';
+  } else if (/\b(platino|platinum|plata|silver)\b/.test(norm)) {
+    color = 'titanium';
+    finish = 'metallic';
+  } else if (/\b(azul|blue|ocean)\b/.test(norm)) {
+    color = 'ocean';
+  } else if (/\b(verde|green|emerald)\b/.test(norm)) {
+    color = 'emerald';
+  } else if (/\b(roja|rojo|red|ruby)\b/.test(norm)) {
+    color = 'ruby';
+  }
+
+  let network: CardNetwork = 'visa';
+  if (/\b(amex|american express)\b/.test(norm)) {
+    network = 'amex';
+  } else if (/\b(mastercard|master|mc)\b/.test(norm)) {
+    network = 'mastercard';
+  }
+
+  const fallbackBank = trimmed.split(/\s+/)[0]?.slice(0, 40) || trimmed.slice(0, 40);
+  return {
+    bankTemplateId: 'custom',
+    bank: fallbackBank,
+    color,
+    network,
+    finish,
+    swatch: '#24262B',
+  };
+}
+

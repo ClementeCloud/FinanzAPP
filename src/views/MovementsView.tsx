@@ -1,6 +1,7 @@
 import {
   ChevronLeft,
   ChevronRight,
+  CreditCard as CardIcon,
   FileSpreadsheet,
   Filter,
   Layers,
@@ -24,6 +25,7 @@ import {
   type TransactionType,
 } from '../types/finance';
 import { getMsiInstallmentAmount } from '../utils/cardBilling';
+import { computeMonthlyCashFlow, summarizeTransactionsCashFlow } from '../utils/creditRadar';
 import {
   formatMonthLabel,
   formatRelativeDayHeader,
@@ -176,15 +178,12 @@ export function MovementsView({
     cardMap,
   ]);
 
-  const totals = useMemo(() => {
-    let income = 0;
-    let expense = 0;
-    for (const tx of filtered) {
-      if (tx.type === 'income') income += tx.amount;
-      else expense += tx.amount;
+  const cashSummary = useMemo(() => {
+    if (!showAllMonths && activeFilterCount === 0 && !search.trim()) {
+      return computeMonthlyCashFlow(transactions, selectedMonth);
     }
-    return { income, expense };
-  }, [filtered]);
+    return summarizeTransactionsCashFlow(filtered);
+  }, [transactions, selectedMonth, showAllMonths, activeFilterCount, search, filtered]);
 
   const groupedByDate = useMemo(() => {
     const groups: { date: string; items: Transaction[] }[] = [];
@@ -337,7 +336,7 @@ export function MovementsView({
         )}
       </search>
 
-      {/* Control 2: Compact Month Stepper + 1-Line Subtle Income/Expense Summary */}
+      {/* Control 2: Compact Month Stepper + Real Cash-Flow Summary */}
       <div className="surface-card rounded-[16px] px-2.5 py-2">
         <div className="flex items-center justify-between gap-2">
           <button
@@ -347,7 +346,7 @@ export function MovementsView({
               setSelectedMonth((m) => shiftMonthKey(m, -1));
             }}
             aria-label="Mes anterior"
-            className="h-8 w-8 rounded-[10px] flex items-center justify-center active:scale-90 transition-transform cursor-pointer"
+            className="h-8 w-8 rounded-[10px] flex items-center justify-center active:scale-90 transition-transform cursor-pointer shrink-0"
             style={{ color: 'var(--text-primary)' }}
           >
             <ChevronLeft size={18} />
@@ -357,18 +356,29 @@ export function MovementsView({
             <p className="text-[14px] font-semibold tracking-[-0.01em] truncate">
               {showAllMonths ? 'Todos los meses' : formatMonthLabel(selectedMonth)}
             </p>
-            <p
-              className="text-[11.5px] mt-0.5 flex items-center justify-center gap-2 tabular-nums flex-wrap"
+            <div
+              className="text-[11.5px] mt-0.5 flex items-center justify-center gap-1.5 tabular-nums flex-wrap"
               style={{ color: 'var(--text-secondary)' }}
             >
               <span style={{ color: 'var(--positive)' }} className="font-semibold">
-                +<Money amount={totals.income} privacyMode={privacyMode} />
+                +<Money amount={cashSummary.totalIncome} privacyMode={privacyMode} />
               </span>
               <span style={{ color: 'var(--text-tertiary)' }}>·</span>
               <span style={{ color: 'var(--danger)' }} className="font-semibold">
-                -<Money amount={totals.expense} privacyMode={privacyMode} />
+                -<Money amount={cashSummary.cashPaidOut} privacyMode={privacyMode} />{' '}
+                <span className="font-normal text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                  Pagado en cuenta
+                </span>
               </span>
-            </p>
+              {cashSummary.creditChargedThisMonth > 0 && (
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold"
+                  style={{ backgroundColor: 'var(--bg-grouped)', color: 'var(--text-secondary)' }}
+                >
+                  Crédito: <Money amount={cashSummary.creditChargedThisMonth} privacyMode={privacyMode} />
+                </span>
+              )}
+            </div>
           </div>
 
           <button
@@ -378,7 +388,7 @@ export function MovementsView({
               setSelectedMonth((m) => shiftMonthKey(m, 1));
             }}
             aria-label="Mes siguiente"
-            className="h-8 w-8 rounded-[10px] flex items-center justify-center active:scale-90 transition-transform cursor-pointer"
+            className="h-8 w-8 rounded-[10px] flex items-center justify-center active:scale-90 transition-transform cursor-pointer shrink-0"
             style={{ color: 'var(--text-primary)' }}
           >
             <ChevronRight size={18} />
@@ -411,11 +421,13 @@ export function MovementsView({
                   const card =
                     tx.paymentMethodId !== 'debit' ? cardMap.get(tx.paymentMethodId) : undefined;
                   const isIncome = tx.type === 'income';
+                  const isCardPayment = tx.category === 'Pago de tarjeta';
                   const canDeferToMsi =
                     tx.type === 'expense' &&
                     tx.paymentMethodId !== 'debit' &&
                     Boolean(card) &&
-                    !tx.isMsi;
+                    !tx.isMsi &&
+                    !isCardPayment;
                   const msiMonthly =
                     tx.isMsi && tx.msiMonths
                       ? getMsiInstallmentAmount(tx.amount, tx.msiMonths, 1)
@@ -449,7 +461,21 @@ export function MovementsView({
                               className="flex items-center gap-1.5 text-[11.5px] mt-0.5 truncate"
                               style={{ color: 'var(--text-secondary)' }}
                             >
-                              <span className="truncate">{card ? card.name : 'Débito'}</span>
+                              <span className="truncate">
+                                {card ? card.name : isCardPayment ? 'Dinero en cuenta' : 'Débito'}
+                              </span>
+                              {isCardPayment && (
+                                <span
+                                  className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md shrink-0"
+                                  style={{
+                                    backgroundColor: 'rgba(94, 92, 230, 0.14)',
+                                    color: '#5E5CE6',
+                                  }}
+                                >
+                                  <CardIcon size={10} />
+                                  Pago de tarjeta
+                                </span>
+                              )}
                               {tx.isMsi && tx.msiMonths && (
                                 <span
                                   className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-md shrink-0"

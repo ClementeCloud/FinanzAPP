@@ -243,6 +243,7 @@ export const CATEGORY_COLORS: Record<string, string> = {
   Entretenimiento: '#FF375F',
   Salud: '#2AC3B8',
   Otros: '#8E8E93',
+  'Pago de tarjeta': '#5E5CE6',
   Nómina: '#30D158',
   Extra: '#38BDF8',
 };

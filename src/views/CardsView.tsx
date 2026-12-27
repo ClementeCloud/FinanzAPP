@@ -86,7 +86,7 @@ interface CardsViewProps {
     markFullyPaid: boolean;
     snapshot?: Omit<CardStatementSnapshot, 'msiIdsAdvanced'>;
     msiPlansInCycle?: CycleMsiAdvanceTarget[];
-  }) => void;
+  }) => Promise<void> | void;
   onMarkCycleStatus: (params: {
     cardId: string;
     cycleKey: string;
@@ -273,19 +273,14 @@ export function CardsView({
   };
 
   const getLastClosedStatusBadge = (cycle: CardBillingCycleSummary) => {
-    if (cycle.status === 'paid') {
-      return { label: 'Pagado', bg: 'var(--positive-soft)', color: 'var(--positive)' };
+    if (cycle.status === 'pending' && cycle.remainingToPay > 0) {
+      return {
+        label: 'Pendiente',
+        bg: cycle.daysUntilDue <= 3 ? 'var(--danger-soft)' : 'var(--warning-soft)',
+        color: cycle.daysUntilDue <= 3 ? 'var(--danger)' : 'var(--warning)',
+      };
     }
-    if (cycle.status === 'empty') {
-      return { label: 'Sin saldo', bg: 'var(--bg-grouped)', color: 'var(--text-secondary)' };
-    }
-    if (cycle.daysUntilDue < 0) {
-      return { label: 'Vencido', bg: 'var(--danger-soft)', color: 'var(--danger)' };
-    }
-    if (cycle.daysUntilDue <= 3) {
-      return { label: 'Pendiente', bg: 'var(--danger-soft)', color: 'var(--danger)' };
-    }
-    return { label: 'Pendiente', bg: 'var(--warning-soft)', color: 'var(--warning)' };
+    return { label: 'Pagado', bg: 'var(--positive-soft)', color: 'var(--positive)' };
   };
 
   const getHistoryStatusBadge = (cycle: CardBillingCycleSummary) => {
@@ -413,21 +408,6 @@ export function CardsView({
             const { card, lastClosedCycle, openCycle, activeMsiPlans, settledMsiPlans, msiProjection6m } =
               selectedBanking;
             const lastBadge = getLastClosedStatusBadge(lastClosedCycle);
-            const dueCountdown =
-              lastClosedCycle.status !== 'pending'
-                ? null
-                : lastClosedCycle.daysUntilDue < 0
-                  ? `Venció hace ${Math.abs(lastClosedCycle.daysUntilDue)}d`
-                  : lastClosedCycle.daysUntilDue === 0
-                    ? 'Vence hoy'
-                    : lastClosedCycle.daysUntilDue === 1
-                      ? 'Vence mañana'
-                      : `En ${lastClosedCycle.daysUntilDue} días`;
-
-            const displayClosedAmount =
-              lastClosedCycle.status === 'pending'
-                ? lastClosedCycle.remainingToPay
-                : lastClosedCycle.cycleAmount;
 
             const utilColor =
               selectedBanking.utilizationPercent >= 80
@@ -438,6 +418,11 @@ export function CardsView({
 
             const hasPendingClosed =
               lastClosedCycle.status === 'pending' && lastClosedCycle.remainingToPay > 0;
+            const creditAfterPayingCutoff = Math.min(
+              card.limit,
+              Math.round((selectedBanking.availableCredit + lastClosedCycle.remainingToPay) * 100) /
+                100
+            );
             const linkedServices = openCycle.linkedServices;
             const maxProjectionAmount = Math.max(
               1,
@@ -455,8 +440,8 @@ export function CardsView({
 
             return (
               <div className="space-y-2.5 tab-enter">
-                {/* MINIMALIST CARD SUMMARY */}
-                <article className="surface-card rounded-[24px] p-4.5 space-y-4">
+                {/* MINIMALIST CARD SUMMARY: 2 BLOCKS (Corte actual + Siguiente estado de cuenta) */}
+                <article className="surface-card rounded-[24px] p-4.5 space-y-3.5">
                   {/* Top Row: Name + Dates + ••• Action Sheet */}
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -481,74 +466,104 @@ export function CardsView({
                     </button>
                   </div>
 
-                  {/* Pago para no generar intereses */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className="text-[11.5px] font-semibold uppercase tracking-[0.04em]"
+                  {/* 2 Side-by-Side Blocks (stack cleanly on ultra-narrow viewports) */}
+                  <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2.5">
+                    {/* Bloque 1 — Corte actual (por pagar) */}
+                    <div
+                      className="rounded-[16px] p-3 flex flex-col justify-between gap-2 min-w-0"
+                      style={{
+                        backgroundColor: 'var(--bg-card-subtle)',
+                        border: '1px solid var(--border-hairline)',
+                      }}
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span
+                            className="text-[11px] font-semibold uppercase tracking-[0.03em] truncate"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            Corte actual
+                          </span>
+                          <span
+                            className="text-[10px] font-semibold px-2 py-0.5 rounded-full whitespace-nowrap shrink-0"
+                            style={{ backgroundColor: lastBadge.bg, color: lastBadge.color }}
+                          >
+                            {lastBadge.label}
+                          </span>
+                        </div>
+
+                        <p className="text-[22px] font-bold tracking-[-0.03em] leading-none pt-0.5 tabular-nums truncate">
+                          <Money amount={lastClosedCycle.remainingToPay} privacyMode={privacyMode} />
+                        </p>
+                      </div>
+
+                      <p
+                        className="text-[11.5px] leading-snug truncate"
                         style={{ color: 'var(--text-secondary)' }}
                       >
-                        Pago para no generar intereses
-                      </span>
-                      <span
-                        className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full whitespace-nowrap shrink-0"
-                        style={{ backgroundColor: lastBadge.bg, color: lastBadge.color }}
-                      >
-                        {lastBadge.label}
-                      </span>
+                        Límite{' '}
+                        <strong style={{ color: 'var(--text-primary)' }}>
+                          {formatCycleDateShort(lastClosedCycle.dates.dueDate)}
+                        </strong>
+                      </p>
                     </div>
 
-                    <p className="text-[30px] font-bold tracking-[-0.032em] leading-none pt-1 tabular-nums">
-                      <Money amount={displayClosedAmount} privacyMode={privacyMode} />
-                    </p>
+                    {/* Bloque 2 — Siguiente estado de cuenta */}
+                    <div
+                      className="rounded-[16px] p-3 flex flex-col justify-between gap-2 min-w-0"
+                      style={{
+                        backgroundColor: 'var(--bg-card-subtle)',
+                        border: '1px solid var(--border-hairline)',
+                      }}
+                    >
+                      <div className="space-y-1.5">
+                        <span
+                          className="text-[11px] font-semibold uppercase tracking-[0.03em] block truncate"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          Siguiente estado de cuenta
+                        </span>
 
-                    <p className="text-[12px] pt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                      Límite{' '}
-                      <strong style={{ color: 'var(--text-primary)' }}>
-                        {formatCycleDateShort(lastClosedCycle.dates.dueDate)}
-                      </strong>
-                      {dueCountdown ? ` · ${dueCountdown}` : ''}
-                      {lastClosedCycle.statement ? ' · Estado oficial' : ' · Cálculo Money'}
-                    </p>
+                        <p
+                          className="text-[17px] font-bold tracking-[-0.025em] leading-tight tabular-nums truncate"
+                          style={{ color: 'var(--positive)' }}
+                        >
+                          Libre:{' '}
+                          <Money
+                            amount={selectedBanking.availableCredit}
+                            privacyMode={privacyMode}
+                          />
+                        </p>
+                      </div>
 
-                    {lastClosedCycle.status === 'pending' && lastClosedCycle.paidAmount > 0 && (
-                      <p className="text-[11.5px]" style={{ color: 'var(--positive)' }}>
-                        Abonado <Money amount={lastClosedCycle.paidAmount} privacyMode={privacyMode} />{' '}
-                        de <Money amount={lastClosedCycle.cycleAmount} privacyMode={privacyMode} />
-                      </p>
-                    )}
+                      <div className="space-y-0.5 text-[11px] leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                        <p className="truncate tabular-nums">
+                          Llevas{' '}
+                          <Money
+                            amount={selectedBanking.openCycleAccumulated}
+                            privacyMode={privacyMode}
+                            className="font-semibold text-[var(--text-primary)]"
+                          />{' '}
+                          · Corte {formatCycleDateShort(openCycle.dates.cutoffDate)}
+                        </p>
+                        {lastClosedCycle.remainingToPay > 0 && (
+                          <p className="truncate tabular-nums" style={{ color: 'var(--text-tertiary)' }}>
+                            Al pagar corte:{' '}
+                            <Money
+                              amount={creditAfterPayingCutoff}
+                              privacyMode={privacyMode}
+                              className="font-semibold text-[var(--text-secondary)]"
+                            />
+                          </p>
+                        )}
+                      </div>
+                    </div>
                   </div>
 
-                  {/* Disponible real + Límite + Barra limpia */}
-                  <div
-                    className="pt-3.5 space-y-2"
-                    style={{ borderTop: '1px solid var(--border-hairline)' }}
-                  >
-                    <div className="flex items-baseline justify-between gap-2">
-                      <div className="min-w-0">
-                        <span className="text-[11.5px] block" style={{ color: 'var(--text-secondary)' }}>
-                          Disponible real
-                        </span>
-                        <Money
-                          amount={selectedBanking.availableCredit}
-                          privacyMode={privacyMode}
-                          className="text-[17px] font-bold tabular-nums text-[var(--positive)]"
-                        />
-                      </div>
-                      <div className="text-right shrink-0">
-                        <span className="text-[11.5px] block" style={{ color: 'var(--text-secondary)' }}>
-                          Límite de crédito
-                        </span>
-                        <Money
-                          amount={card.limit}
-                          privacyMode={privacyMode}
-                          className="text-[14px] font-semibold tabular-nums"
-                        />
-                      </div>
-                    </div>
-
+                  {/* Thin Utilization Bar + Límite on right */}
+                  <div className="space-y-1.5">
                     <div
-                      className="h-2 w-full rounded-full overflow-hidden"
+                      className="h-1.5 w-full rounded-full overflow-hidden"
                       style={{ backgroundColor: 'var(--bg-grouped)' }}
                       role="progressbar"
                       aria-valuenow={Math.round(selectedBanking.utilizationPercent)}
@@ -571,12 +586,17 @@ export function CardsView({
                     >
                       <span>{Math.round(selectedBanking.utilizationPercent)}% utilizado</span>
                       <span>
-                        Próx. corte {formatCycleDateShort(openCycle.dates.cutoffDate)}
+                        Límite{' '}
+                        <Money
+                          amount={card.limit}
+                          privacyMode={privacyMode}
+                          className="font-semibold text-[var(--text-secondary)]"
+                        />
                       </span>
                     </div>
                   </div>
 
-                  {/* Primary Direct Action Button */}
+                  {/* Primary Action + Discreet Defer to MSI */}
                   <div className="pt-0.5 space-y-2">
                     {hasPendingClosed ? (
                       <>

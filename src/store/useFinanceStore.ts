@@ -1546,15 +1546,40 @@ export function useFinanceStore() {
       const u = await ensureAuthenticatedUser();
       if (!u) return false;
       const newRef = doc(collection(db, 'transactions'));
+      const optimisticTx: Transaction = { ...tx, id: newRef.id };
+      const prevTransactions = latestTransactionsRef.current;
+      if (!prevTransactions.some((t) => t.id === newRef.id)) {
+        const nextTransactions = [optimisticTx, ...prevTransactions];
+        latestTransactionsRef.current = nextTransactions;
+        setState((prev) =>
+          prev.transactions.some((t) => t.id === newRef.id)
+            ? prev
+            : { ...prev, transactions: [optimisticTx, ...prev.transactions] }
+        );
+      }
       try {
         await setDoc(newRef, serializeTransactionForFirestore(u.uid, tx));
         return true;
       } catch (err) {
+        latestTransactionsRef.current = prevTransactions;
+        setState((prev) => ({
+          ...prev,
+          transactions: prev.transactions.filter((t) => t.id !== newRef.id),
+        }));
         handleFirestoreError(err, OperationType.CREATE, `transactions/${newRef.id}`);
       }
     },
     [ensureAuthenticatedUser]
   );
+
+  const addPreviewTransaction = useCallback((tx: Omit<Transaction, 'id'>): Transaction => {
+    const id = `tx-local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const created: Transaction = { ...tx, id };
+    const nextTransactions = [created, ...latestTransactionsRef.current];
+    latestTransactionsRef.current = nextTransactions;
+    setState((prev) => ({ ...prev, transactions: nextTransactions }));
+    return created;
+  }, []);
 
   const addTransactionsBulk = useCallback(
     async (items: Omit<Transaction, 'id'>[]): Promise<boolean> => {
@@ -2415,7 +2440,12 @@ export function useFinanceStore() {
       note?: string;
       snapshot?: Omit<CardStatementSnapshot, 'msiIdsAdvanced'>;
       msiPlansInCycle?: CycleMsiAdvanceTarget[];
-    }): { statement: CardStatement; advancedMsiCount: number; settledMsiCount: number } => {
+    }): {
+      statement: CardStatement;
+      amountPaidNow: number;
+      advancedMsiCount: number;
+      settledMsiCount: number;
+    } => {
       const now = new Date();
       const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
       const existing = latestCardStatementsRef.current.find(
@@ -2427,6 +2457,7 @@ export function useFinanceStore() {
       const nextPaid = params.markFullyPaid
         ? Math.max(prevPaid + cleanPayment, cleanEffective)
         : Math.round((prevPaid + cleanPayment) * 100) / 100;
+      const amountPaidNow = Math.max(0, Math.round((nextPaid - prevPaid) * 100) / 100);
       const isPaid = params.markFullyPaid || nextPaid >= cleanEffective - 0.005;
 
       const resolvedMsiTargets =
@@ -2467,7 +2498,7 @@ export function useFinanceStore() {
       );
       commitLocalCardStatements([record, ...others]);
       syncStatementToCloud(record);
-      return { statement: record, advancedMsiCount, settledMsiCount };
+      return { statement: record, amountPaidNow, advancedMsiCount, settledMsiCount };
     },
     [commitLocalCardStatements, syncStatementToCloud, applyCyclePaidMsiAdvancement, resolveCycleMsiTargets]
   );
@@ -3141,6 +3172,7 @@ export function useFinanceStore() {
     toggleLightDark,
     togglePrivacyMode,
     addTransaction,
+    addPreviewTransaction,
     addTransactionsBulk,
     updateTransaction,
     deleteTransaction,

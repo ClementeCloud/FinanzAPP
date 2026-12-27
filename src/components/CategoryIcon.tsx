@@ -1,6 +1,7 @@
 import {
   Briefcase,
   Car,
+  CreditCard,
   Dumbbell,
   Film,
   Gift,
@@ -66,6 +67,7 @@ const BUILTIN_ICON_MAP: Record<string, LucideIcon> = {
   Entretenimiento: Film,
   Salud: HeartPulse,
   Otros: Tag,
+  'Pago de tarjeta': CreditCard,
   Nómina: Briefcase,
   Extra: Sparkles,
 };
@@ -85,7 +87,7 @@ export function getCategoryColor(
 
 interface CategoryIconProps {
   category: Category;
-  size?: 'sm' | 'md' | 'lg';
+  size?: 'xs' | 'sm' | 'md' | 'lg';
   customCategories?: CustomCategoryItem[];
   overrideColor?: string;
   overrideIcon?: BudgetIconKey;
@@ -109,12 +111,14 @@ export function CategoryIcon({
   const color = getCategoryColor(category, customCategories, overrideColor);
 
   const boxClass =
-    size === 'sm'
-      ? 'h-8 w-8 rounded-[10px]'
-      : size === 'lg'
-        ? 'h-11 w-11 rounded-[14px]'
-        : 'h-10 w-10 rounded-[12px]';
-  const iconSize = size === 'sm' ? 15 : size === 'lg' ? 20 : 18;
+    size === 'xs'
+      ? 'h-5 w-5 rounded-[6px]'
+      : size === 'sm'
+        ? 'h-8 w-8 rounded-[10px]'
+        : size === 'lg'
+          ? 'h-11 w-11 rounded-[14px]'
+          : 'h-10 w-10 rounded-[12px]';
+  const iconSize = size === 'xs' ? 12 : size === 'sm' ? 15 : size === 'lg' ? 20 : 18;
 
   return (
     <span

@@ -9,7 +9,11 @@ import type {
   Transaction,
 } from '../types/finance';
 import { formatCycleDateShort, type CardBankingSummary } from '../utils/cardBilling';
-import { computeMonthlySummary, getSubscriptionMonthlyAmount } from '../utils/creditRadar';
+import {
+  computeMonthlyCashFlow,
+  computeMonthlySummary,
+  getSubscriptionMonthlyAmount,
+} from '../utils/creditRadar';
 import { formatMonthLabel, getMonthKey } from '../utils/format';
 
 interface OverviewViewProps {
@@ -38,6 +42,11 @@ export function OverviewView({
   onOpenSubscriptions,
 }: OverviewViewProps) {
   const currentMonthKey = getMonthKey(new Date());
+
+  const cashFlow = useMemo(
+    () => computeMonthlyCashFlow(transactions, currentMonthKey),
+    [transactions, currentMonthKey]
+  );
 
   const summary = useMemo(
     () => computeMonthlySummary(transactions, cards, currentMonthKey),
@@ -147,17 +156,20 @@ export function OverviewView({
 
   return (
     <div className="space-y-3.5 tab-enter">
-      {/* 1. Tarjeta Hero de Balance */}
-      <section className="surface-card rounded-[24px] p-5" aria-label="Balance del mes">
+      {/* 1. Tarjeta Hero de Dinero en Cuenta */}
+      <section className="surface-card rounded-[24px] p-5" aria-label="Dinero en cuenta">
         <div className="flex items-center justify-between gap-2">
           <span
             className="text-[12px] font-medium truncate"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {formatMonthLabel(currentMonthKey)}
+            <strong className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Dinero en cuenta
+            </strong>{' '}
+            · {formatMonthLabel(currentMonthKey)}
           </span>
           <span
-            className="text-[11px] font-semibold tracking-[0.04em] uppercase"
+            className="text-[11px] font-semibold tracking-[0.04em] uppercase shrink-0"
             style={{ color: 'var(--text-tertiary)' }}
           >
             MXN
@@ -167,10 +179,10 @@ export function OverviewView({
         <p
           className="text-[38px] font-bold tracking-[-0.038em] leading-none mt-2 tabular-nums"
           style={{
-            color: summary.availableBalance < 0 ? 'var(--danger)' : 'var(--text-primary)',
+            color: cashFlow.realAccountBalance < 0 ? 'var(--danger)' : 'var(--text-primary)',
           }}
         >
-          <Money amount={summary.availableBalance} privacyMode={privacyMode} />
+          <Money amount={cashFlow.realAccountBalance} privacyMode={privacyMode} />
         </p>
 
         <div
@@ -186,7 +198,7 @@ export function OverviewView({
               <span>Ingresos</span>
             </div>
             <p className="text-[16px] font-semibold tracking-[-0.015em] mt-0.5 tabular-nums truncate">
-              <Money amount={summary.totalIncome} privacyMode={privacyMode} />
+              <Money amount={cashFlow.totalIncome} privacyMode={privacyMode} />
             </p>
           </div>
 
@@ -196,13 +208,30 @@ export function OverviewView({
               style={{ color: 'var(--text-secondary)' }}
             >
               <ArrowUpRight size={13} style={{ color: 'var(--danger)' }} className="shrink-0" />
-              <span>Gastado</span>
+              <span>Pagado este mes</span>
             </div>
             <p className="text-[16px] font-semibold tracking-[-0.015em] mt-0.5 tabular-nums truncate">
-              <Money amount={summary.totalExpenses} privacyMode={privacyMode} />
+              <Money amount={cashFlow.cashPaidOut} privacyMode={privacyMode} />
             </p>
           </div>
         </div>
+
+        {cardsCutoffSummary.totalPendingAtCutoff > 0 && (
+          <p
+            className="text-[11.5px] mt-3 pt-2.5 truncate tabular-nums"
+            style={{
+              borderTop: '1px solid var(--border-hairline)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            Pendiente en tarjetas:{' '}
+            <Money
+              amount={cardsCutoffSummary.totalPendingAtCutoff}
+              privacyMode={privacyMode}
+              className="font-semibold"
+            />
+          </p>
+        )}
       </section>
 
       {/* 2. Tarjetas · Pago al corte */}
